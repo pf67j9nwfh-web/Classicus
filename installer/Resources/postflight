@@ -1,0 +1,19 @@
+#!/bin/sh
+LOG=/var/log/classicus_install.log
+S=/Library/Classicus/bin/classicus-setup
+if [ -f /Library/Classicus/Apple.cpgz ] || [ -e "/System/Library/CoreServices/Classic Startup.app/Contents/Resources/TruBlueEnvironment" ]; then
+  { date; /bin/sh $S install; } > $LOG 2>&1; r=$?
+else   # Apple's files are still missing: Classicus Setup guides through getting them
+  { date; /bin/sh $S app; } > $LOG 2>&1; r=$?
+fi
+cat $LOG
+# open Setup if something is still to do
+u=`stat -f %Su /dev/console`
+if [ $r = 0 ] && [ "$u" != root ] && [ -z "$COMMAND_LINE_INSTALL" ]; then
+  if [ ! -e "/System/Library/CoreServices/Classic Startup.app/Contents/MacOS/Classic Startup.tiger" ] || ! ls /*/"Mac OS ROM" /Volumes/*/*/"Mac OS ROM" 2>/dev/null | grep -q .; then
+    # open passes the environment on: root's TMPDIR would keep Setup from asking for the password
+    unset TMPDIR
+    su "$u" -c "/usr/bin/open -a /Applications/Classicus.app"
+  fi
+fi
+exit $r

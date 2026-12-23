@@ -1,0 +1,9 @@
+# built by installer/make_installer.sh
+build/
+*.dylib
+/src/startupstub/ClassicStartupStub
+
+# never publish Apple software
+*.cpgz
+
+.DS_Store

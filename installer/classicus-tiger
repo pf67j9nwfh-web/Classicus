@@ -1,0 +1,82 @@
+#!/bin/sh
+# classicus-tiger check <source>          says what a source is (one line)
+# classicus-tiger get <source> <archive>  collects Apple's Classic files from it into <archive> (.cpgz)
+#
+# A source is: a Mac OS X 10.4 install disc (mounted: a DVD or a disc image), a disk with Mac OS X 10.4 installed ("/" for
+# this Mac), or an archive made by the Tiger Export Kit. Classic is the same in every PowerPC 10.4 (10.4.0 to 10.4.11);
+# discs that came with Intel Macs don't have it.
+# "get" prints PROGRESS n, SAY text and ERROR text lines for Classicus Setup.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+TBE_MD5=65ddf692585f939b174c7df0f1251e86
+B=`dirname "$0"`
+P="System/Installation/Packages"
+fail() { echo "ERROR $*"; [ -n "$W" ] && rm -rf "$W"; exit 1; }
+tbe_of() { t="$1/System/Library/CoreServices/Classic Startup.app/Contents/Resources/TruBlueEnvironment"; [ -e "$t.orig" ] && t="$t.orig"; echo "$t"; }
+good_tbe() { [ -e "$1" ] && [ "`md5 -q "$1"`" = $TBE_MD5 ]; }
+version_of() { defaults read "$1/System/Library/CoreServices/SystemVersion" ProductVersion 2>/dev/null; }
+
+check() {
+  S=${1%/}
+  if [ -f "$1" ]; then
+    n=`gzip -dc "$1" 2>/dev/null | cpio -it 2>/dev/null | grep -c "Classic Startup.app/Contents/Resources/TruBlueEnvironment$"`
+    [ "$n" -gt 0 ] && echo export || echo unknown; return
+  fi
+  v=`version_of "$S"`
+  if [ -d "$S/$P/Essentials.pkg" ]; then
+    case "$v" in 10.4|10.4.*) ;; *) echo "wrongdisc $v"; return ;; esac
+    if lsbom -s "$S/$P/Essentials.pkg/Contents/Archive.bom" 2>/dev/null | grep -q "/TruBlueEnvironment$"; then echo "disc $v"; else echo "intel $v"; fi
+    return
+  fi
+  if good_tbe "`tbe_of "$S"`"; then echo "disk $v"; return; fi
+  [ -n "$v" ] && echo "nodisk $v" || echo unknown
+}
+
+# the packages of a 10.4 disc with the translations of Classic for this Mac's languages (English is in Essentials)
+language_packages() {
+  u=`stat -f %Su /dev/console`; [ "$u" = root ] && u=
+  for l in `defaults read "${u:+/Users/$u/Library/Preferences/}.GlobalPreferences" AppleLanguages 2>/dev/null | tr -d '(),"' | head -5`; do
+    case $l in
+      English|en|en_*|en-*) break ;;      # languages after English would never be shown
+      French|fr*) echo French ;; German|de*) echo German ;; Spanish|es*) echo Spanish ;; Italian|it*) echo Italian ;; Dutch|nl*) echo Dutch ;;
+      Japanese|ja*) echo Japanese ;; ko*) echo Korean ;; sv*) echo Swedish ;; nb*|no*) echo Norwegian ;; da*) echo Danish ;; fi*) echo Finnish ;;
+      pt*) echo BrazilianPortuguese ;; zh-Hans|zh_CN) echo SimplifiedChinese ;; zh-Hant|zh_TW) echo TraditionalChinese ;;
+    esac
+  done
+}
+unpack() {   # from to package
+  "$B/gzfeed" $1 $2 "$3/Contents/Archive.pax.gz" | (cd "$W/x" && pax -r -p p './System/Library/CoreServices/Classic Startup.app*' './System/Library/Extensions/SharedIP.kext*' \
+    './System/Library/PreferencePanes/Classic.prefPane*' './System/Library/CoreServices/Menu Extras/Classic.menu*' >/dev/null 2>&1)
+}
+
+get() {
+  S=${1%/}; O=$2; k=`check "$1"`
+  W=`mktemp -d /tmp/classicustiger.XXXXXX` || fail "There is no room for temporary files."
+  mkdir "$W/x" "$W/a"
+  case "$k" in
+  export) cp "$1" "$O" || fail "Couldn't copy the export."; rm -rf "$W"; echo "PROGRESS 100"; return ;;
+  disc*)
+    echo "SAY Unpacking Classic from the Tiger disc"
+    L=`language_packages`
+    unpack 0 80 "$S/$P/Essentials.pkg" 2>&1 1>/dev/null
+    for l in $L; do [ -f "$S/$P/$l.pkg/Contents/Archive.pax.gz" ] && { echo "SAY Unpacking Classic's $l texts"; unpack 80 90 "$S/$P/$l.pkg" 2>&1 1>/dev/null; }; done
+    R="$W/x" ;;
+  disk*) echo "SAY Copying Classic from the disk with Tiger"; R=$S ;;
+  intel*) fail "This Tiger disc came with an Intel Mac. It doesn't have Classic." ;;
+  *) fail "Classic isn't in the place you chose." ;;
+  esac
+  for i in "CoreServices/Classic Startup.app" Extensions/SharedIP.kext PreferencePanes/Classic.prefPane "CoreServices/Menu Extras/Classic.menu"; do
+    b=`basename "$i"`; [ -d "$R/System/Library/$i" ] || fail "$b is missing there."
+    ditto --rsrc "$R/System/Library/$i" "$W/a/$b" || fail "Couldn't copy $b."
+  done
+  r="$W/a/Classic Startup.app/Contents/Resources"
+  [ -e "$r/TruBlueEnvironment.orig" ] && mv -f "$r/TruBlueEnvironment.orig" "$r/TruBlueEnvironment"; rm -f "$r/TBETrace"
+  good_tbe "$r/TruBlueEnvironment" || fail "This is a different version of Classic than the one in Mac OS X 10.4 for PowerPC."
+  echo "PROGRESS 92"
+  ditto -c -z --rsrc "$W/a" "$O" || fail "Couldn't write the Classic files."
+  rm -rf "$W"; echo "PROGRESS 100"
+}
+case "$1" in
+  check) check "$2" ;;
+  get) get "$2" "$3" ;;
+  *) echo "usage: classicus-tiger check <source> | get <source> <archive>" >&2; exit 2 ;;
+esac

@@ -1,0 +1,6 @@
+{
+    BundleName = "Classicus.bundle";
+    LoadBundleOnLaunch = YES;
+    LocalizedNames = { English = "Classicus"; };
+    NoMenuEntry = YES;
+}

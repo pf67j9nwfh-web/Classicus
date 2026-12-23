@@ -1,0 +1,261 @@
+#!/bin/sh
+# classicus-setup install | uninstall | status
+# classicus-setup app                         just Classicus.app, whose Setup does the rest
+# classicus-setup paper on|off                the simulated printer "Classicus Paper", which makes PDF files
+# classicus-setup guided <tiger|-> <os9|-> [paper]    for Classicus Setup: <tiger> is a source for classicus-tiger, <os9> is
+#                                             pkg:<package>, arc: or arcf:<zip or tar archive> or folder:<System Folder to copy>
+#
+# Puts the Classic environment of Mac OS X 10.4 onto this Mac OS X 10.5 PowerPC system, or takes it off again.
+# Run as root. The Classicus package's postflight runs "install"; "Uninstall Classicus" runs "uninstall".
+#
+# Apple's own files are not part of Classicus. They come from /Library/Classicus/Apple.cpgz, an archive that Classicus Setup
+# makes (with classicus-tiger) from a Mac OS X 10.4 disc or disk, or the Tiger Export Kit on a Mac with 10.4: Classic Startup.app, SharedIP.kext, Classic.prefPane,
+# Classic.menu. Everything that has to be patched is patched here, and the originals are kept:
+#   Classic Startup.app/Contents/Resources/TruBlueEnvironment.orig, .../MacOS/Classic Startup.orig,
+#   <system binary>.classicus-orig
+# /System Folder (Mac OS 9) and users' files are never touched.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+umask 022
+L=/Library/Classicus
+CS="/System/Library/CoreServices/Classic Startup.app"
+TBE="$CS/Contents/Resources/TruBlueEnvironment"
+STARTUP="$CS/Contents/MacOS/Classic Startup"
+PANE=/System/Library/PreferencePanes/Classic.prefPane
+MENU="/System/Library/CoreServices/Menu Extras/Classic.menu"
+KEXT=/System/Library/Extensions/SharedIP.kext
+APP=/Applications/Classicus.app
+IM=/Library/InputManagers/Classicus
+TBE_MD5=65ddf692585f939b174c7df0f1251e86     # the same in every PowerPC 10.4 (the library uses its addresses)
+LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+PRE=$L/preexisting                           # Apple items that were here before Classicus was first installed
+
+hooked_binaries() { cat <<EOF
+/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer
+/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
+/usr/bin/open
+/usr/bin/osascript
+EOF
+}
+say()  { echo "classicus-setup: $*"; }
+die()  { echo "classicus-setup: ERROR: $*" >&2; exit 1; }
+patch_macho() { /usr/bin/python $L/bin/machopatch.py "$@"; }
+uses() { grep -q "$2" "$1" 2>/dev/null; }     # does binary $1 load the library named $2?
+classic_running() { ps -axo comm= | grep -q '[T]ruBlueEnvironment$'; }
+need_root() { [ "`id -u`" = 0 ] || die "run this as root (sudo)"; }
+# put $1 (new contents) in place of $2 with owner root:wheel and mode $3; the running copy keeps its old file
+place() { cp "$1" "$2.classicus-new" && chown root:wheel "$2.classicus-new" && chmod $3 "$2.classicus-new" && mv -f "$2.classicus-new" "$2"; }
+restart_ui() { killall Finder Dock SystemUIServer 2>/dev/null; return 0; }
+forget_pane_cache() { rm -f /Users/*/Library/Caches/com.apple.preferencepanes.* /Library/Caches/com.apple.preferencepanes.* 2>/dev/null; return 0; }
+
+install_app() {
+  rm -rf $APP; ditto -x -z --rsrc $L/share/Classicus.app.cpgz /Applications || die "couldn't install Classicus.app"
+  chown -R root:admin $APP; chmod -R u=rwX,go=rX $APP; $LSREG -f $APP
+}
+
+# "Classicus Paper": a printer that needs no printer. Each job becomes a PDF in /Users/Shared/Classicus Paper.
+PAPER_BE=/usr/libexec/cups/backend/classicus-paper
+PAPER_PPD="/Library/Printers/PPDs/Contents/Resources/Classicus Paper.ppd"
+paper_on() {
+  place $L/share/Paper/classicus-paper $PAPER_BE 700 && mkdir -p "`dirname "$PAPER_PPD"`" && place "$L/share/Paper/Classicus Paper.ppd" "$PAPER_PPD" 644 || return 1
+  lpadmin -p Classicus_Paper -D "Classicus Paper" -L "PDF files in /Users/Shared/Classicus Paper" -E -v classicus-paper:/tray -P "$PAPER_PPD" -o printer-is-shared=false || return 1
+  say "added the printer Classicus Paper"
+}
+paper_off() {
+  lpstat -v 2>/dev/null | sed -n 's/^device for \(.*\): classicus-paper:.*/\1/p' | while read q; do lpadmin -x "$q" && say "removed the printer $q"; done
+  rm -f $PAPER_BE "$PAPER_PPD"; return 0
+}
+
+# Mac OS 9 for Classic, from a package or a System Folder on a read-only disk. Says "OS9 <System Folder>" at the end.
+copy_os9() {   # System Folder
+  u=`stat -f %Su /dev/console`; d="/System Folder"; i=2; while [ -e "$d" ]; do d="/System Folder $i"; i=$((i + 1)); done
+  echo "SAY Copying the System Folder"
+  ditto --rsrc "$1" "$d" || die "The System Folder couldn't be copied."
+  chown -R "$u:staff" "$d"; chmod -R u+rwX,go+rX "$d"
+  a="Applications (Mac OS 9)"; s="`dirname "$1"`/$a"
+  if [ -d "$s" ] && [ ! -e "/$a" ]; then echo "SAY Copying the Mac OS 9 applications"; ditto --rsrc "$s" "/$a"; chown -R "$u:admin" "/$a"; chmod -R u+rwX,go+rX "/$a"; fi
+  echo "OS9 $d"
+}
+install_os9() {   # kind:path
+  k=${1%%:*}; s=${1#*:}; X=
+  if [ $k = arc ] || [ $k = arcf ]; then
+    echo "SAY Unpacking Mac OS 9"; X=`mktemp -d /tmp/classicusos9.XXXXXX` || die "There is no room for temporary files."
+    case "$s" in
+      *.[zZ][iI][pP]) ditto -x -k --rsrc "$s" "$X" ;;
+      *) (cd "$X" && tar xf "$s") ;;
+    esac || { rm -rf "$X"; die "The archive with Mac OS 9 can't be unpacked."; }
+    f=`/usr/bin/python $L/bin/classicus-os9 find "$X"`; k=${f%%:*}; s=${f#*:}
+  fi
+  case $k in
+  folder) copy_os9 "$s"; [ -n "$X" ] && rm -rf "$X"; return 0 ;;
+  pkg) ;;
+  *) [ -n "$X" ] && rm -rf "$X"; die "There is no Mac OS 9 to install in this." ;;
+  esac
+  [ -e "/System Folder/System" ] && { [ -n "$X" ] && rm -rf "$X"; die "This Mac's startup disk already has a System Folder."; }
+  echo "SAY Installing Mac OS 9"
+  installer -verboseR -pkg "$s" -target / 2>&1 | while read l; do
+    case $l in
+      installer:%*) p=${l#installer:%}; p=${p%%.*}; echo "PROGRESS $((P0 + ${p:-0} * (90 - P0) / 100))" ;;
+      *) echo "$l" ;;
+    esac
+  done
+  [ -n "$X" ] && rm -rf "$X"
+  # whatever it is called: the folder at the top of the disk whose Mac OS ROM arrived last
+  f=`ls -tcd /*/"Mac OS ROM" "/System Folder/System" 2>/dev/null | head -1`
+  [ -n "$f" ] || die "The package didn't install a System Folder."
+  echo "OS9 `dirname "$f"`"
+}
+
+do_guided() {
+  need_root; LOG=/var/log/classicus_install.log
+  classic_running && die "Classic is running. Stop it first, then try again."
+  { date; echo "guided $1 $2 $3"; } > $LOG
+  { guided_steps "$1" "$2" "$3"; } 2>&1 | tee -a $LOG
+}
+guided_steps() {
+  GUIDED=1; P0=0
+  if [ "$1" != - ]; then
+    # Setup's bar: Tiger up to 45 (or 85 without Mac OS 9), Mac OS 9 up to 90
+    m=85; [ "$2" != - ] && m=45
+    { sh $L/bin/classicus-tiger get "$1" $L/Apple.cpgz.new; echo "EXIT $?"; } | { r=1; while read l; do
+        case $l in PROGRESS*) n=${l#PROGRESS }; echo "PROGRESS $((n * m / 100))" ;; EXIT*) r=${l#EXIT } ;; *) echo "$l" ;; esac; done; exit $r; } || { rm -f $L/Apple.cpgz.new; exit 1; }
+    mv -f $L/Apple.cpgz.new $L/Apple.cpgz; P0=$m
+    [ -f $PRE ] || for i in "$CS" "$PANE" "$MENU" "$KEXT"; do [ -e "$i" ] && echo "$i"; done > $PRE
+    # a fresh copy replaces the one Classicus installed earlier (not one that was here before)
+    if [ -e "$CS" ] && ! grep -q -x -F "$CS" $PRE; then rm -rf "$CS"; fi
+  fi
+  [ "$2" != - ] && install_os9 "$2"
+  echo "PROGRESS 91"; echo "SAY Installing Classic"
+  do_install
+  [ "$3" = paper ] && { paper_on || say "the printer Classicus Paper couldn't be added"; }
+  echo "PROGRESS 100"; echo DONE
+}
+do_app() { need_root; killall Classicus ClassicDockProxy 2>/dev/null; sleep 1; install_app; chown -R root:wheel $L; chmod -R go-w $L; }
+
+do_install() {
+  need_root
+  [ "`uname -p`" = powerpc ] || die "Classic needs a PowerPC Mac"
+  case "`sw_vers -productVersion`" in 10.5|10.5.*) ;; *) die "this is for Mac OS X 10.5" ;; esac
+  classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
+  W=`mktemp -d /tmp/classicus.XXXXXX` || die "no temporary directory"
+  trap 'rm -rf "$W"' 0
+  A="$W/apple"; mkdir "$A"
+  if [ -f $L/Apple.cpgz ]; then ditto -x -z --rsrc $L/Apple.cpgz "$A" || die "$L/Apple.cpgz can't be read"; fi
+
+  if [ ! -f $PRE ]; then
+    for i in "$CS" "$PANE" "$MENU" "$KEXT"; do [ -e "$i" ] && echo "$i"; done > $PRE
+  fi
+
+  # 1. Classic itself
+  if [ ! -e "$CS" ]; then
+    [ -d "$A/Classic Startup.app" ] || die "Apple's Classic Startup.app is missing. Open Classicus, which gets it from a Tiger disc."
+    say "installing Classic Startup.app"
+    ditto --rsrc "$A/Classic Startup.app" "$CS" && chown -R root:wheel "$CS" || die "couldn't copy Classic Startup.app"
+  fi
+  o="$TBE.orig"; [ -e "$o" ] || o="$TBE"
+  [ "`md5 -q "$o"`" = $TBE_MD5 ] || die "this Classic Startup.app isn't the one from Mac OS X 10.4, which Classicus needs"
+  [ -e "$TBE.orig" ] || cp -p "$TBE" "$TBE.orig" || die "couldn't keep the original TruBlueEnvironment"
+  patch_macho "$TBE.orig" "$W/tbe" --add-dylib $L/libclassicus_tbeshim.dylib __CFTimeZoneGetNextDSTSwitch _CGSRetainGenericObj \
+    && place "$W/tbe" "$TBE" 4755 || die "couldn't patch TruBlueEnvironment"
+  if [ ! -e "$STARTUP.orig" ]; then cp -p "$STARTUP" "$STARTUP.orig" || die "couldn't keep the original Classic Startup"; fi
+  patch_macho "$STARTUP.orig" "$W/cs" --add-dylib $L/libclassicus_ui.dylib && place "$W/cs" "$STARTUP.tiger" 755 \
+    && place $L/share/ClassicStartupStub "$STARTUP" 755 || die "couldn't patch Classic Startup"
+  say "Classic Startup.app is ready"
+
+  # 2. its network extension
+  if [ -d "$A/SharedIP.kext" ]; then rm -rf $KEXT; ditto --rsrc "$A/SharedIP.kext" $KEXT; fi
+  if [ -d $KEXT ]; then chown -R root:wheel $KEXT; chmod -R u=rwX,go=rX $KEXT; touch /System/Library/Extensions
+  else say "WARNING: no SharedIP.kext: Mac OS 9 applications won't have a network connection"; fi
+
+  # 3. the preference pane and the menu
+  for i in "Classic.prefPane|$PANE" "Classic.menu|$MENU"; do
+    n=${i%%|*}; d=${i#*|}
+    if [ -d "$A/$n" ]; then
+      rm -rf "$d"; ditto --rsrc "$A/$n" "$d"; chown -R root:wheel "$d"
+    fi
+    b="$d/Contents/MacOS/Classic"
+    if [ ! -e "$b" ]; then say "WARNING: no $n"; continue; fi
+    uses "$b" libclassicus_ui && continue
+    patch_macho "$b" "$W/ui" --add-dylib $L/libclassicus_ui.dylib _CPSStartClassicServices && place "$W/ui" "$b" 755 \
+      || say "WARNING: couldn't patch $n"
+  done
+  forget_pane_cache
+
+  # 4. Finder, Dock, Spotlight menu, login items, open and osascript hand Mac OS 9 items to Classic. Linked weakly: these
+  #    programs must start even if someone deletes /Library/Classicus by hand.
+  hooked_binaries | while read b; do
+    [ -e "$b" ] || continue
+    # not patched (first time, or an update replaced it): this is the original to keep
+    uses "$b" libclassicus_ls || cp -p "$b" "$b.classicus-orig" || continue
+    patch_macho "$b.classicus-orig" "$W/ls" --weak --add-dylib $L/libclassicus_ls.dylib && place "$W/ls" "$b" 755 \
+      || say "WARNING: couldn't patch $b (Classic works, but this program won't open Mac OS 9 items by itself)"
+  done
+
+  # 5. the same for Cocoa applications (10.5 ignores input managers that others than root can write to)
+  rm -rf $IM; mkdir -p $IM && ditto $L/share/InputManager $IM
+  chown -R root:admin $IM; chmod -R u=rwX,go=rX $IM; chown root:admin /Library/InputManagers; chmod 755 /Library/InputManagers
+
+  # 6. Classicus.app
+  # a copy that is still running would keep working next to the new one (two Dock icons for every application)
+  # (Classicus Setup, though, is Classicus: it was installed just before)
+  if [ -n "$GUIDED" ]; then killall ClassicDockProxy 2>/dev/null; else killall Classicus ClassicDockProxy 2>/dev/null; sleep 1; install_app; fi
+
+  [ -e $L/shim.conf ] || cp $L/share/shim.conf $L/shim.conf
+  chown -R root:wheel $L; chmod -R go-w $L
+  rm -f /tmp/classicus_tbe.log /tmp/classicus_ls.log /tmp/classicus_ui.log
+  ls /*/"Mac OS ROM" /Volumes/*/*/"Mac OS ROM" 2>/dev/null | grep -q . || say "NOTE: there is no Mac OS 9 System Folder yet; Classic needs one to start (see Read Me)"
+  restart_ui
+  say "installed"
+}
+
+do_uninstall() {
+  need_root
+  classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
+  killall Classicus ClassicDockProxy 2>/dev/null
+  pre() { [ -f $PRE ] && grep -q -x -F "$1" $PRE; }
+  hooked_binaries | while read b; do
+    if uses "$b" libclassicus_ls; then
+      [ -e "$b.classicus-orig" ] && mv -f "$b.classicus-orig" "$b" && say "restored $b"
+    else rm -f "$b.classicus-orig"; fi
+  done
+  rm -rf $IM; rmdir /Library/InputManagers 2>/dev/null
+  paper_off
+  # login item and menu bar item of the user who is logged in
+  u=`stat -f %Su /dev/console`
+  [ "$u" != root ] && su "$u" -c "/usr/bin/python $L/bin/forget_classic.py" 2>/dev/null
+  rm -rf "$PANE" "$MENU" $KEXT $APP
+  if pre "$CS"; then
+    [ -e "$TBE.orig" ] && mv -f "$TBE.orig" "$TBE"
+    [ -e "$STARTUP.orig" ] && mv -f "$STARTUP.orig" "$STARTUP"
+    rm -f "$STARTUP.tiger"; say "left Apple's Classic Startup.app, which was here before Classicus"
+  else rm -rf "$CS"; fi
+  touch /System/Library/Extensions
+  forget_pane_cache
+  rm -f /tmp/classicus_tbe.log /tmp/classicus_ls.log /tmp/classicus_ui.log
+  rm -rf /Library/Receipts/Classicus.pkg /Library/Receipts/boms/net.classicus.pkg.bom
+  pkgutil --forget net.classicus.pkg >/dev/null 2>&1
+  restart_ui
+  rm -rf $L
+  echo "classicus-setup: removed. The Mac OS 9 System Folder and applications were left alone."
+}
+
+do_status() {
+  for f in $L/libclassicus_tbeshim.dylib $L/libclassicus_ls.dylib $L/libclassicus_ui.dylib $APP $IM "$TBE" "$PANE" "$MENU" $KEXT "/System Folder/System"; do
+    if [ -e "$f" ]; then echo "present  $f"; else echo "MISSING  $f"; fi
+  done
+  uses "$TBE" libclassicus_tbeshim && echo "patched  $TBE" || echo "NOT patched  $TBE"
+  hooked_binaries | while read b; do if uses "$b" libclassicus_ls; then echo "patched  $b"; else echo "NOT patched  $b"; fi; done
+  if classic_running; then echo "Classic is running"; else echo "Classic is not running"; fi
+}
+
+case "$1" in
+  install) do_install ;;
+  uninstall) do_uninstall ;;
+  app) do_app ;;
+  guided) do_guided "$2" "$3" "$4" ;;
+  paper) need_root; case "$2" in on) paper_on || die "the printer couldn't be added" ;; off) paper_off ;; *) echo "usage: classicus-setup paper on|off" >&2; exit 2 ;; esac ;;
+  status) do_status ;;
+  *) echo "usage: classicus-setup install | uninstall | status | app | paper on|off | guided <tiger|-> <os9|-> [paper]" >&2; exit 2 ;;
+esac
+exit

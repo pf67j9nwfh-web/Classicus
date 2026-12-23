@@ -1,0 +1,44 @@
+#!/bin/sh
+# classicus-paper: CUPS backend of the simulated printer "Classicus Paper" (part of Classicus).
+# Instead of printing, it puts each job as a PDF, one page per sheet, into /Users/Shared/Classicus Paper and opens it
+# for the user who printed. CUPS has already applied the paper size, page range, copies and layout by then.
+#   classicus-paper job user title copies options [file]
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+if [ $# = 0 ]; then echo 'direct classicus-paper:/tray "Classicus Paper" "Classicus Paper (prints to PDF)" "MFG:Classicus;MDL:Paper;CMD:PDF;"'; exit 0; fi
+[ $# -ge 5 ] || { echo "Usage: classicus-paper job user title copies options [file]" >&2; exit 1; }
+J=$1; U=$2; T=$3; C=1; O="/Users/Shared/Classicus Paper"
+echo "STATE: +connecting-to-device" >&2
+mkdir -p "$O" 2>/dev/null; chmod 1777 "$O" 2>/dev/null
+[ -d "$O" ] || { echo "ERROR: The folder $O can't be made" >&2; exit 1; }
+# LaserWriter 8's jobs from Mac OS 9 are all called TemporaryCustom_PS_File; the document's title is inside: (SimpleText: Letter)
+case "$T" in TemporaryCustom_PS_File*)
+  D=`head -c 8192 "/var/spool/cups/d\`printf %05d $J\`-001" 2>/dev/null | tr '\r' '\n' | sed -n 's/^%%Title: *//p' | head -1 | sed -e 's/^(//' -e 's/) *$//' -e 's/\\\\\([()]\)/\1/g'`
+  C=`head -c 8192 "/var/spool/cups/d\`printf %05d $J\`-001" 2>/dev/null | tr '\r' '\n' | sed -n 's/^%RBINumCopies: *\([0-9]*\).*/\1/p' | head -1`
+  [ -n "$D" ] && T=${D#*: } || T="Mac OS 9 document" ;;
+esac
+# a file name from the title: no path, no leading dot, not too long
+N=`printf %s "$T" | tr '/:\r\n\t' '-----' | sed 's/^[. ]*//' | cut -c1-80`; [ -n "$N" ] || N=Untitled
+F="$O/$N.pdf"; i=2; while [ -e "$F" ]; do F="$O/$N $i.pdf"; i=$((i + 1)); done
+echo "STATE: -connecting-to-device" >&2; echo "INFO: Putting $N on paper" >&2
+if [ -n "$6" ]; then cat "$6" > "$F"; else cat > "$F"; fi || { echo "ERROR: $F can't be written" >&2; rm -f "$F"; exit 1; }
+case "`head -c 5 "$F"`" in %PDF-) ;; *) echo "ERROR: The job wasn't a PDF file" >&2; rm -f "$F"; exit 4 ;; esac
+# a PostScript printer makes the copies LaserWriter 8 asks for itself; the PDF has one set
+if [ "${C:-1}" -gt 1 ] && [ "$C" -le 100 ]; then python - "$F" $C <<'PY' || echo "DEBUG: copies weren't added" >&2
+import sys
+from Quartz import PDFDocument
+from Foundation import NSURL
+u = NSURL.fileURLWithPath_(sys.argv[1].decode('utf-8')); d = PDFDocument.alloc().initWithURL_(u); n = d.pageCount()
+for c in range(1, int(sys.argv[2])):
+    o = PDFDocument.alloc().initWithURL_(u)
+    for i in range(n): d.insertPage_atIndex_(o.pageAtIndex_(i), d.pageCount())
+data = d.dataRepresentation(); open(sys.argv[1], 'wb').write(str(buffer(data)))
+PY
+fi
+chown "$U" "$F" 2>/dev/null; chmod 600 "$F"
+# show it, if the user who printed is the one at the screen
+if [ "`stat -f %Su /dev/console`" = "$U" ]; then
+  P=`ps axo pid,comm | awk '/loginwindow$/{print $1; exit}'`
+  [ -n "$P" ] && launchctl bsexec $P sudo -u "$U" open -a Preview "$F" >&2 || echo "DEBUG: couldn't open Preview" >&2
+fi
+echo "INFO: Ready" >&2
+exit 0

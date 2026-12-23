@@ -1,0 +1,77 @@
+#!/usr/bin/python
+"""classicus-os9 look <item>    is there a Mac OS 9 to install in it? Prints one line: pkg:<package>, arc:<archive with a package>, arcf:<archive
+                             with a System Folder>, sit:, or none
+classicus-os9 find <folder>  the same for an unpacked archive: pkg:<package> or folder:<System Folder>
+
+Names don't matter, many variants are around. What counts is what is inside: a folder with the Finder and a System or
+Mac OS ROM file next to it. Packages: old and new ones (.pkg, .mpkg, bundles and flat files). Archives: zip and tar, with such
+a package or a System Folder itself. A folder or disk is searched two levels deep."""
+import os, shutil, subprocess, sys, tempfile
+
+TAR = ('.tar', '.tgz', '.tar.gz', '.tbz', '.tar.bz2'); SIT = ('.sit', '.sitx', '.hqx', '.bin', '.sea')
+
+def out(*a):
+    p = subprocess.Popen(a, stdout=subprocess.PIPE, stderr=open('/dev/null', 'w'), stdin=open('/dev/null')); return p.communicate()[0]
+def has_os9(names):
+    finder = set(); system = set()
+    for n in names:
+        d, b = os.path.split(n.rstrip('/'))
+        if '__MACOSX' in d: continue
+        if b == 'Finder': finder.add(d)
+        elif b in ('System', 'Mac OS ROM'): system.add(d)
+    return finder & system
+def bom_ok(bom): return bool(has_os9(out('/usr/bin/lsbom', '-s', bom).split('\n')))
+def is_pkg(p):
+    l = p.lower().rstrip('/')
+    if not l.endswith(('.pkg', '.mpkg')): return False
+    if os.path.isdir(p):
+        for d, ds, fs in os.walk(p):
+            for f in fs:
+                if f.endswith('.bom') and not f.startswith('._') and os.path.getsize(os.path.join(d, f)) > 1000 and bom_ok(os.path.join(d, f)): return True
+        return False
+    return bool(has_os9(out('/usr/sbin/pkgutil', '--payload-files', p).split('\n')))
+def is_arc(p):
+    l = p.lower(); z = l.endswith('.zip')
+    if not os.path.isfile(p) or not (z or l.endswith(TAR)): return False
+    if z: names = [n.rstrip('\r') for n in out('/usr/bin/unzip', '-Z1', p).split('\n')]
+    else: names = out('/usr/bin/tar', 'tf', p).split('\n')
+    if has_os9(names): return 'arcf:'
+    boms = [n for n in names if n.endswith('.bom') and '.pkg/' in n.lower() and '/._' not in n and '__MACOSX' not in n]
+    flat = [n for n in names if n.lower().endswith('.pkg') and not os.path.basename(n).startswith('._') and '__MACOSX' not in n]
+    t = tempfile.mkdtemp('', 'classicusos9')
+    try:
+        for n in boms + flat:
+            f = os.path.join(t, os.path.basename(n)); o = open(f, 'wb')
+            if z: a = ['/usr/bin/unzip', '-p', p, n.replace('[', '[[]')]
+            else: a = ['/usr/bin/tar', 'xOf', p, n]
+            subprocess.call(a, stdout=o, stderr=open('/dev/null', 'w')); o.close()
+            if n in flat and is_pkg(f) or n in boms and os.path.getsize(f) > 1000 and bom_ok(f): return 'arc:'
+            os.remove(f)
+    finally: shutil.rmtree(t, True)
+    return False
+def ls(p):
+    try: return [os.path.join(p, n) for n in sorted(os.listdir(p)) if not n.startswith('.')]
+    except OSError: return []
+def is_sf(p):
+    n = os.path.isdir(p) and ls(p) or []; return len(n) < 1000 and bool(has_os9(n))
+def walk(p, depth):     # the item, then what is in it
+    yield p
+    if depth and os.path.isdir(p) and not p.lower().endswith(('.pkg', '.mpkg', '.app')) and not os.path.islink(p):
+        for n in ls(p):
+            for x in walk(n, depth - 1): yield x
+def look(p):
+    items = list(walk(p, 2))[:3000]
+    for i in items:
+        if is_pkg(i): return 'pkg:' + i
+    for i in items:
+        k = is_arc(i)
+        if k: return k + i
+    return os.path.isfile(p) and p.lower().endswith(SIT) and 'sit:' or 'none'
+def find(p):
+    for i in walk(p, 5):
+        if is_pkg(i): return 'pkg:' + i
+        if is_sf(i): return 'folder:' + i
+    return 'none'
+
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] in ('look', 'find'): print {'look': look, 'find': find}[sys.argv[1]](sys.argv[2])
+else: sys.exit(__doc__)

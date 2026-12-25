@@ -1,0 +1,64 @@
+#!/usr/bin/python
+# classicus-paper: the tray of the printer "Classicus Paper" on Intel Macs. The printer sends its jobs to a port that only this
+# Mac can reach: PDF from Mac OS X, PostScript from Mac OS 9. launchd starts this for each job, with the job as its standard
+# input. It becomes a PDF file in /Users/Shared/Classicus Paper and opens in Preview.
+import sys, os, re, select, tempfile
+O = '/Users/Shared/Classicus Paper'
+if not os.path.isdir(O): os.mkdir(O); os.chmod(O, 01777)
+h, w = tempfile.mkstemp('', '.job.', O); end = ''; quiet = 0
+while True:     # CUPS keeps the connection open after the last byte: the job ends with %%EOF and a second of silence
+    if select.select([0], [], [], 1)[0]:
+        d = os.read(0, 65536)
+        if not d: break
+        os.write(h, d); end = (end + d)[-40:]; quiet = 0
+    else:
+        quiet += 1
+        if '%%EOF' in end or quiet > 120: break
+os.close(h); null = os.open('/dev/null', os.O_RDWR)
+for i in 0, 1, 2: os.dup2(null, i)      # hangs up
+t = u''; copies = 1
+try:
+    from Quartz import PDFDocument, PDFDocumentTitleAttribute
+    from Foundation import NSURL
+except ImportError: PDFDocument = None      # Mac OS X 10.4
+url = lambda f: NSURL.fileURLWithPath_(f.decode('utf-8'))
+head = open(w).read(16384); ps = head.find('%!')
+if 0 <= ps < 1024:      # what LaserWriter 8 has put in: (SimpleText: Letter), and the copies, which it leaves to the printer
+    m = re.search(r'%%Title: *([^\r\n]*)', head); c = 0      # in the encoding of that Mac OS 9 (Classic leaves the number of its script in /tmp), \nnn for what isn't ASCII
+    try: c = int(open('/tmp/classicus-%d.script' % os.getuid()).read(8))
+    except (IOError, ValueError): pass
+    if m:
+        s = re.sub(r'\\([0-7]{1,3}|.)', lambda x: x.group(1)[0] in '01234567' and chr(int(x.group(1), 8) & 255) or x.group(1), re.sub(r'^\(|\) *$', '', m.group(1)))
+        c = {1: 'cp932', 2: 'cp950', 3: 'cp949', 6: 'mac_greek', 7: 'mac_cyrillic', 25: 'gbk', 29: 'mac_latin2'}.get(c, 'mac_roman')
+        try: t = s.decode(c, 'replace')
+        except LookupError:      # 10.4's Python doesn't know these
+            i, o = os.popen2(['/usr/bin/iconv', '-c', '-f', c.upper(), '-t', 'UTF-8']); i.write(s); i.close(); t = o.read().decode('utf-8', 'replace')
+    m = re.search(r'%RBINumCopies: *(\d+)', head); copies = m and min(int(m.group(1)), 100) or 1
+    os.spawnv(os.P_WAIT, '/usr/bin/pstopdf', ['pstopdf', w, '-o', w + '.pdf']); os.remove(w); w += '.pdf'
+if not os.path.exists(w) or open(w).read(5) != '%PDF-': os.path.exists(w) and os.remove(w); sys.exit(1)
+os.chmod(w, 0600)
+try:
+    d = PDFDocument.alloc().initWithURL_(url(w)); t = t or (d.documentAttributes() or {}).get(PDFDocumentTitleAttribute) or u''; k = d.pageCount()
+    if copies > 1:
+        for c in range(1, copies):
+            o = PDFDocument.alloc().initWithURL_(url(w))
+            for i in range(k): d.insertPage_atIndex_(o.pageAtIndex_(i), d.pageCount())
+        data = d.dataRepresentation(); open(w, 'wb').write(str(buffer(data)))
+except Exception:
+    m = not t and re.search(r'/Title\s*\(((?:[^()\\]|\\.)*)\)', open(w, 'rb').read())      # without PDFDocument
+    if m:
+        s = re.sub(r'(?s)\\(.)', r'\1', m.group(1)); t = s[:2] == '\xfe\xff' and s[2:].decode('utf-16-be', 'ignore') or s.decode('mac_roman')
+    if copies > 1:
+        try:
+            from CoreGraphics import CGDataProviderCreateWithFilename, CGPDFDocumentCreateWithProvider, CGPDFContextCreateWithFilename      # 10.4
+            d = CGPDFDocumentCreateWithProvider(CGDataProviderCreateWithFilename(w)); o = CGPDFContextCreateWithFilename(w + '.new', d.getMediaBox(1))
+            for c in range(copies):
+                for i in range(1, d.getNumberOfPages() + 1): r = d.getMediaBox(i); o.beginPage(r); o.drawPDFDocument(r, d, i); o.endPage()
+            o.finish(); os.rename(w + '.new', w); os.chmod(w, 0600)
+        except Exception: pass
+t = re.sub(u'^[A-Z][^:/]{0,30}: +', u'', t); t = re.sub(u'[/:\r\n\t]', u'-', t).strip(u'. ')[:80]      # the file is called after the document
+if not t or t.startswith(u'TemporaryCustom'): t = u'Mac OS 9 document'
+n = t; i = 2
+while os.path.exists(os.path.join(O, n.encode('utf-8') + '.pdf')): n = u'%s %d' % (t, i); i += 1
+f = os.path.join(O, n.encode('utf-8') + '.pdf'); os.rename(w, f)
+os.execv('/usr/bin/open', ['open', '-a', 'Preview', f])

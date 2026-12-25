@@ -1,0 +1,61 @@
+Classicus @VERSION@
+=============
+
+Runs Mac OS 9 applications next to your Mac OS X applications, where Mac OS X itself can't:
+
+- PowerPC Macs with Mac OS X 10.5 Leopard. With 10.4 Tiger, which has Classic, it adds what Classic doesn't have (see below)
+- Intel Macs with Mac OS X 10.4 Tiger, 10.5 Leopard or 10.6 Snow Leopard, with a 64-bit processor
+  (Core 2 Duo, Xeon or later; not the Core Duo and Core Solo of the first Intel Macs)
+
+Classicus contains no Apple software. You need
+- Mac OS X 10.4 Tiger for PowerPC Macs: its install DVD, a disc image of it, or a PowerPC Mac that runs Tiger
+  (see Tiger Export Kit in Extras). Discs that came with Intel Macs don't have Classic.
+- Mac OS 9.1 or later, in any language: an installer package, or a System Folder. If it isn't in English, use a Tiger install disc (in any
+  language), not a disk with Tiger: the disc has Classic's files for all 15 languages that Tiger knows. Others start with the English files.
+- on Snow Leopard also Rosetta, an optional install of its disc. Tiger and Leopard have it.
+
+Install on an Intel Mac
+1. Drag Classicus to the Applications folder and open it.
+2. Setup asks for Tiger and for Mac OS 9. It needs no administrator: everything goes to the Library folder in your home folder.
+   Mac OS 9 gets a disk image of its own there, or goes directly on the startup disk, as you like.
+
+Install on a PowerPC Mac
+1. Open Classicus right here. It opens an installer, which asks for an administrator's password.
+2. Setup opens and asks for Tiger and for Mac OS 9.
+
+Update from Classicus 1.0 (PowerPC Macs with Leopard)
+Stop Classic, then open Classicus right here: its installer replaces 1.0. Mac OS 9, your settings and the files from Tiger stay.
+If your Mac OS 9 isn't in English and 1.0 couldn't start it, open Setup afterwards and choose a Tiger install disc once more: 1.0 took
+only the languages of your Mac OS X.
+
+PowerPC Macs with Tiger
+Classic and Mac OS 9 have to be there already. The installer changes two files of Classic and keeps the originals. In System Preferences >
+Classic > Advanced there is then "Use the Mac OS 9 Finder", "Colors in Mac OS 9" and "Printer that makes PDF files" (Classicus Paper, which
+asks for an administrator's password). Everything else stays Apple's.
+
+The first start asks to update files in the Mac OS 9 System Folder: click Update.
+
+Use
+- Double-click a Mac OS 9 application or document, and Classic starts by itself. Each application gets its own icon in the Dock.
+- System Preferences > Classic has the settings: start at login, the Classic menu, sleep, the Mac OS 9 Finder, and more.
+- "Classicus Paper" is a printer that makes PDF files. Add it in Setup, or in the Classic pane on Intel Macs and on PowerPC
+  Macs with Tiger.
+- Open Classicus while Classic is running to stop it, to choose the number of colours that Mac OS 9 sees, to always open a kind of
+  document with a Mac OS 9 application, or to come back to Setup.
+
+3D Tests
+Three small Mac OS 9 applications in Extras show whether 3D uses the graphics card. Start Classic, then double-click one:
+- GL 3D: a turning ring in OpenGL. Its window's title has the name of the graphics card and the frames per second.
+- GL Full: the same full screen at 640 x 480 for about half a minute; the frame rates come in a window afterwards.
+- RAVE: a turning shape in QuickDraw 3D RAVE.
+They have no menus: the close box or Command-Q quits.
+
+Remove
+- Intel: open Classicus while Classic is running, click Setup and then Remove Classicus. This moves the parts in your Library folder, and
+  the disk image with Mac OS 9 and everything on it, to the Trash: copy what you want to keep first. Then put Classicus in the Trash.
+  A Mac OS 9 that is directly on the startup disk stays there.
+- PowerPC: stop Classic, then open Uninstall Classicus in Extras. Mac OS 9 and your files stay where they are.
+
+If something goes wrong
+If Classic doesn't react any more, open Classicus and press Stop, and then Stop again to force it.
+The log is Library/Logs/Classicus.log in your home folder on an Intel Mac, and /tmp/classicus_tbe.log on a PowerPC Mac.

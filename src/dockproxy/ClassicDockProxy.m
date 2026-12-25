@@ -9,6 +9,7 @@
  */
 #import <Cocoa/Cocoa.h>
 #include <Carbon/Carbon.h>
+#include "../compat104.h"
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -92,6 +93,7 @@ static NSImage *ClassicIcon(NSString *path)
         [rep drawInRect:NSMakeRect(0, 0, 128, 128)];
         [img unlockFocus];
     }
+    if (!img) { Handle h = Get1Resource('icns', rid); if (h && (img = [[[NSImage alloc] initWithData:[NSData dataWithBytes:*h length:GetHandleSize(h)]] autorelease])) [img setSize:NSMakeSize(128, 128)]; }
     CloseResFile(rf); UseResFile(saved);
     return img;
 }
@@ -146,7 +148,8 @@ static void InstallRelay(void)
     NSMutableArray *items = [NSMutableArray arrayWithObject:[NSURL fileURLWithPath:appPath]]; NSEnumerator *e = [pendingDocs objectEnumerator]; NSString *f;
     LSLaunchURLSpec sp = { 0 };
     while ((f = [e nextObject])) [items addObject:[NSURL fileURLWithPath:f]];
-    sp.appURL = (CFURLRef)[NSURL fileURLWithPath:@"/Applications/Classicus.app"]; sp.itemURLs = (CFArrayRef)items; sp.launchFlags = kLSLaunchDefaults;
+    if (LSFindApplicationForInfo(kLSUnknownCreator, CFSTR("net.classicus.Classicus"), NULL, NULL, &sp.appURL) || !sp.appURL) sp.appURL = (CFURLRef)[[NSURL fileURLWithPath:@"/Applications/Classicus.app"] retain];
+    sp.itemURLs = (CFArrayRef)items; sp.launchFlags = kLSLaunchDefaults;
     LSOpenFromURLSpec(&sp, NULL);
     [NSApp terminate:nil];
 }
@@ -160,7 +163,8 @@ static NSImage *tileIcon; static int tileSets;
         return;
     }
     NSImage *icon = ClassicIcon(appPath);
-    if (!icon && appPath) { icon = [[NSWorkspace sharedWorkspace] iconForFile:appPath]; [icon setSize:NSMakeSize(128, 128)]; }
+    /* no icon of its own: not the Finder's for it, which is the crossed-out one of a program that can't be opened */
+    if (!icon && appPath) { icon = [[NSWorkspace sharedWorkspace] iconForFileType:NSFileTypeForHFSTypeCode('APPL')]; [icon setSize:NSMakeSize(128, 128)]; }
     if (icon) { tileIcon = [icon retain]; [NSApp setApplicationIconImage:icon]; }
     {   /* and as this stand-in's own icon, for the Force Quit window and the launch animation */
         NSString *b = [[NSBundle mainBundle] bundlePath];

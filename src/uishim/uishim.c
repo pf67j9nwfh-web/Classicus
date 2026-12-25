@@ -1,7 +1,7 @@
 /* Classicus UI shim: makes Tiger's Classic.prefPane and Classic.menu work on Mac OS X 10.5.
    It is loaded into patched copies of those bundles (LC_LOAD_DYLIB, see installer/classicus-setup) and
    rebinds only their imports, so System Preferences and SystemUIServer are otherwise untouched.
-   On 10.4 it only logs (to /tmp/classicus_ui.log), which is how the calls were worked out. */
+   On a PowerPC Mac with 10.4 the pane keeps Apple's own calls, and only libclassicus_pane is added to it. */
 #include <Carbon/Carbon.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -20,10 +20,13 @@
 #include <mach-o/nlist.h>
 
 static FILE *ui_log;
-static int ui_is105(void) { static int v = -1; if (v < 0) { SInt32 g = 0; Gestalt(gestaltSystemVersion, &g); v = g >= 0x1050; } return v; }
+/* on an Intel Mac (under Rosetta) 10.4 has no Classic either: do as on 10.5 */
+static int ui_rosetta(void) { int r = 1; size_t n = sizeof r; if (sysctlbyname("sysctl.proc_native", &r, &n, 0, 0)) r = 1; return !r; }
+static int ui_is105(void) { static int v = -1; if (v < 0) { SInt32 g = 0; Gestalt(gestaltSystemVersion, &g); v = g >= 0x1050 || ui_rosetta(); } return v; }
 static void ui_logf(const char *fmt, ...)
 {
     va_list ap;
+    if (!ui_log && getenv("CLASSICUS_ENGINE")) ui_log = stderr;      /* the Intel version: into Classicus.log */
     if (!ui_log) { ui_log = fopen("/tmp/classicus_ui.log", "a"); if (!ui_log) return; setvbuf(ui_log, 0, _IOLBF, 0); }
     va_start(ap, fmt); fprintf(ui_log, "[%d] ", getpid()); vfprintf(ui_log, fmt, ap); va_end(ap);
 }
@@ -175,7 +178,8 @@ static long u_CPSGetProcessInfo(long a, long b, long c, long d, long e, long f, 
         r = 0;
     } else {
         r = rp(a,b,c,d,e,f,g,h);
-        if (r == 0 && info && ui_is105() && ui_is_tbe_psn(p)) { info[2] = (UInt32)ui_tbe_pid(); info[6] = 'APPL'; info[7] = 'bbox'; info[8] = 0xffffffff; }
+        if (r == 0 && info && ui_is105() && ui_is_tbe_psn(p)) { info[2] = (UInt32)ui_tbe_pid(); info[6] = 'APPL'; info[7] = 'bbox'; info[8] = 0xffffffff;
+            if (ui_child > 0) info[4] = 0; }     /* a Classic process (on 10.4, Mac OS 9's input registers one early): Classic Startup only passes clicks and keys on when it sees one */
     }
     if (cfg_log()) { ui_logf("CPSGetProcessInfo(%lx.%lx, e %lx) = %ld\n", p ? (long)p->highLongOfPSN : -1, p ? (long)p->lowLongOfPSN : -1, e, r);
                      if (r == 0) { ui_dump("info", b, 10); if (e) ui_dump("e", e, 8); } }
@@ -191,14 +195,15 @@ static long u_CPSLaunchApplication(long a, long b, long c, long d, long e, long 
     if (!ui_is105() || !path) { if (!rp) rp = (fn8)ui_real("CPSLaunchApplication"); r = rp ? rp(a,b,c,d,e,f,g,h) : -1; }
     else {
         ui_child = fork();
-        if (ui_child == 0) { setpgid(0, 0); for (i = 3; i < 64; i++) close(i); execl(path, path, (char *)0); _exit(127); }
+        if (ui_child == 0) { const char *eng = getenv("CLASSICUS_ENGINE");    /* Intel: the translator, which starts TruBlueEnvironment */
+            setpgid(0, 0); for (i = 3; i < 64; i++) close(i); if (eng) execl(eng, eng, path, (char *)0); else execl(path, path, (char *)0); _exit(127); }
         r = ui_child > 0 ? -1712 : -1;
         for (i = 0; r == -1712 && i < 600; i++) {   /* up to 30 s */
             if (bootstrap_look_up(bootstrap_port, "BlueBoxMarker", &mk) == 0) r = 0;
             else if (waitpid(ui_child, &st, WNOHANG) == ui_child) { ui_child = 0; r = -1; }
             else usleep(50000);
         }
-        if (r == 0 && f) GetProcessForPID(ui_child, (ProcessSerialNumber *)f);
+        if (r == 0 && f) GetProcessForPID(getenv("CLASSICUS_ENGINE") ? ui_tbe_pid() : ui_child, (ProcessSerialNumber *)f);
     }
     ui_logf("CPSLaunchApplication(%s, %lx, %lx, %lx, %lx, %lx) = %ld, pid %d\n", path ? path : "", b, c, d, e, f, r, (int)ui_child);
     return r;
@@ -313,11 +318,39 @@ static CFStringRef ui_host(CFStringRef app, CFStringRef host)
 { return ui_is105() && app && CFEqual(app, CFSTR("loginwindow")) ? kCFPreferencesAnyHost : host; }
 static long u_CFPreferencesCopyValue(long a, long b, long c, long d, long e, long f, long g, long h)
 { return (long)CFPreferencesCopyValue((CFStringRef)a, (CFStringRef)b, (CFStringRef)c, ui_host((CFStringRef)b, (CFStringRef)d)); }
+/* On an Intel Mac with 10.4 these two would end programs of Mac OS X, see Folders.m */
+static int ui_no_key(CFStringRef k, CFStringRef app) { return ui_rosetta() && k && app && CFEqual(app, CFSTR("com.apple.Classic")) && (CFEqual(k, CFSTR("BlessedDirID")) || CFEqual(k, CFSTR("SystemVRefNum"))); }
 static long u_CFPreferencesSetValue(long a, long b, long c, long d, long e, long f, long g, long h)
-{ CFPreferencesSetValue((CFStringRef)a, (CFPropertyListRef)b, (CFStringRef)c, (CFStringRef)d, ui_host((CFStringRef)c, (CFStringRef)e)); return 0; }
+{ if (ui_no_key((CFStringRef)a, (CFStringRef)c)) return 0; CFPreferencesSetValue((CFStringRef)a, (CFPropertyListRef)b, (CFStringRef)c, (CFStringRef)d, ui_host((CFStringRef)c, (CFStringRef)e)); return 0; }
 static long u_CFPreferencesSynchronize(long a, long b, long c, long d, long e, long f, long g, long h)
 { return CFPreferencesSynchronize((CFStringRef)a, (CFStringRef)b, ui_host((CFStringRef)a, (CFStringRef)c)); }
 
+/* Clicks and keys in the startup window go to a process that Mac OS 9 registers with 10.4's Core Graphics, which is not there on
+   later systems: give them to the TBE shim, through its FIFO. */
+static long ui_pass_event(const unsigned char *rec)
+{
+    char line[8 + 2 * 0xac + 2] = "!event ", fifo[64]; int i, n = 7, fd; long r = -1;
+    for (i = 0; i < 0xac; i++) n += sprintf(line + n, "%02x", rec[i]);
+    line[n++] = '\n';
+    snprintf(fifo, sizeof fifo, "/tmp/classicus-%d.fifo", (int)getuid());
+    if ((fd = open(fifo, O_WRONLY | O_NONBLOCK)) >= 0) { r = write(fd, line, n) == n ? 0 : -1; close(fd); }
+    if (cfg_log()) ui_logf("event type %lx at %d,%d passed on: %ld\n", *(UInt32 *)(rec + 8), (int)*(float *)(rec + 0xc), (int)*(float *)(rec + 0x10), r);
+    return r ? -600 : 0;
+}
+static long u_CPSPostEventTo(long a, long b, long c, long d, long e, long f, long g, long h)
+{
+    static fn8 p; unsigned char rec[0xac]; const unsigned char *v = (const unsigned char *)b;     /* type, x, y, ?, flags, ?, data */
+    if (!ui_is105() || !v) { if (!p) p = (fn8)ui_real("CPSPostEventTo"); return p ? p(a,b,c,d,e,f,g,h) : -1; }
+    memset(rec, 0, sizeof rec);
+    memcpy(rec + 8, v, 4); memcpy(rec + 0xc, v + 4, 8); memcpy(rec + 0x14, v + 4, 8); memcpy(rec + 0x24, v + 0x10, 4); memcpy(rec + 0x6c, v + 0x18, 0x10);
+    return ui_pass_event(rec);
+}
+static long u_CPSPostEventRecordTo(long a, long b, long c, long d, long e, long f, long g, long h)
+{
+    static fn8 p;
+    if (!ui_is105() || !b) { if (!p) p = (fn8)ui_real("CPSPostEventRecordTo"); return p ? p(a,b,c,d,e,f,g,h) : -1; }
+    return ui_pass_event((const unsigned char *)b);
+}
 struct ui_rebind { const char *name; void *repl; };
 static struct ui_rebind ui_rb[] = {
     { "_CPSIsClassicRunningInAnySession", u_CPSIsClassicRunningInAnySession },
@@ -326,6 +359,8 @@ static struct ui_rebind ui_rb[] = {
     { "_CPSGetNextProcess", u_CPSGetNextProcess },
     { "_CPSGetProcessInfo", u_CPSGetProcessInfo },
     { "_CPSLaunchApplication", u_CPSLaunchApplication },
+    { "_CPSPostEventTo", u_CPSPostEventTo },
+    { "_CPSPostEventRecordTo", u_CPSPostEventRecordTo },
     { "_CGSCopySessionList", u_CGSCopySessionList },
     { "_AESendMessage", u_AESendMessage },
     { "_GetNextProcess", u_GetNextProcess },
@@ -384,11 +419,15 @@ static void ui_add_image(const struct mach_header *mh, intptr_t slide)
     Dl_info di;
     if (!dladdr(mh, &di) || !di.dli_fname) return;
     if (strstr(di.dli_fname, "Classic.prefPane/") || strstr(di.dli_fname, "Classic.menu/") || strstr(di.dli_fname, "Classic Startup.app/Contents/MacOS/")) {
-        ui_logf("image %s (10.%d)\n", di.dli_fname, ui_is105() ? 5 : 4); ui_rebind_image(mh, slide);
-        if (ui_is105() && strstr(di.dli_fname, "Classic.prefPane/")) {
+        if (ui_is105()) { ui_logf("image %s\n", di.dli_fname); ui_rebind_image(mh, slide); }     /* on a PowerPC Mac with 10.4 only the pane gets something more */
+        if (strstr(di.dli_fname, "Classic.prefPane/")) {
             CFRunLoopTimerRef t = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent() + 0.05, 0, 0, 0, ui_pane_timer, 0);
             CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes); CFRelease(t);
         }
     }
 }
-__attribute__((constructor)) static void ui_init(void) { _dyld_register_func_for_add_image(ui_add_image); }
+__attribute__((constructor)) static void ui_init(void)
+{
+    if (getenv("CLASSICUS_ENGINE")) unsetenv("DYLD_INSERT_LIBRARIES");      /* only for this program, not for those it starts */
+    _dyld_register_func_for_add_image(ui_add_image);
+}

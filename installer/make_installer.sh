@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build the Classicus installer disk image on Mac OS X 10.5 (Developer Tools needed; uses sudo for file ownership).
+# Build the installer for PowerPC Macs, on Mac OS X 10.5 (Developer Tools needed; uses sudo for file ownership).
 #   make_installer.sh [--with-apple <Apple.cpgz>]
-# Without the option the result contains no Apple files and can be given to others. With it, Apple's files (from
-# "Classicus Tiger Export.cpgz") are inside, for installing on your own Macs in one step.
+# Without the option: build/PowerPC.tgz, with the package and the uninstaller, for make_release.sh. They contain no Apple files.
+# With it: a disk image with Apple's files (from "Classicus Tiger Export.cpgz") inside, for your own PowerPC Macs, in one step.
 set -e
 cd "`dirname "$0"`/.."; C=`pwd`; V=`cat installer/VERSION`; I=$C/installer
 APPLE=; NAME=Classicus
@@ -67,10 +67,12 @@ cat > "$P/Contents/Info.plist" <<END
 </dict></plist>
 END
 
+osacompile -o "$W/dmg/Uninstall Classicus.app" "installer/Uninstall Classicus.applescript"
+mkdir -p build
+if [ -z "$APPLE" ]; then rm -f build/PowerPC.tgz; (cd "$W/dmg" && COPYFILE_DISABLE=1 tar czf "$C/build/PowerPC.tgz" .); ls -la build/PowerPC.tgz; exit 0; fi
 echo "== disk image"
 sed "s/@VERSION@/$V/" installer/Resources/English.lproj/ReadMe.txt > "$W/dmg/Read Me.txt"
-osacompile -o "$W/dmg/Uninstall Classicus.app" "installer/Uninstall Classicus.applescript"
-if [ -z "$APPLE" ]; then cp -R "installer/Tiger Export Kit" "$W/dmg/"; chmod -R u=rwX,go=rX "$W/dmg/Tiger Export Kit"; chmod 755 "$W/dmg/Tiger Export Kit/"*.command; fi
-mkdir -p build; D="build/$NAME $V.dmg"; rm -f "$D"
+cp LICENSE "$W/dmg/License.txt"
+D="build/$NAME $V.dmg"; rm -f "$D"
 hdiutil create -quiet -volname "$NAME" -srcfolder "$W/dmg" -fs HFS+ -format UDZO "$D"
 ls -la "$D"

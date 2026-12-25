@@ -31,18 +31,9 @@ check() {
   [ -n "$v" ] && echo "nodisk $v" || echo unknown
 }
 
-# the packages of a 10.4 disc with the translations of Classic for this Mac's languages (English is in Essentials)
-language_packages() {
-  u=`stat -f %Su /dev/console`; [ "$u" = root ] && u=
-  for l in `defaults read "${u:+/Users/$u/Library/Preferences/}.GlobalPreferences" AppleLanguages 2>/dev/null | tr -d '(),"' | head -5`; do
-    case $l in
-      English|en|en_*|en-*) break ;;      # languages after English would never be shown
-      French|fr*) echo French ;; German|de*) echo German ;; Spanish|es*) echo Spanish ;; Italian|it*) echo Italian ;; Dutch|nl*) echo Dutch ;;
-      Japanese|ja*) echo Japanese ;; ko*) echo Korean ;; sv*) echo Swedish ;; nb*|no*) echo Norwegian ;; da*) echo Danish ;; fi*) echo Finnish ;;
-      pt*) echo BrazilianPortuguese ;; zh-Hans|zh_CN) echo SimplifiedChinese ;; zh-Hant|zh_TW) echo TraditionalChinese ;;
-    esac
-  done
-}
+# The packages of a 10.4 disc with Classic in other languages than English, which is in Essentials. All of them: Classic doesn't start if it lacks
+# the files for the language of Mac OS 9, and that needn't be a language of this Mac.
+LANGUAGES="French German Spanish Italian Dutch Japanese Korean Swedish Norwegian Danish Finnish BrazilianPortuguese SimplifiedChinese TraditionalChinese"
 unpack() {   # from to package
   "$B/gzfeed" $1 $2 "$3/Contents/Archive.pax.gz" | (cd "$W/x" && pax -r -p p './System/Library/CoreServices/Classic Startup.app*' './System/Library/Extensions/SharedIP.kext*' \
     './System/Library/PreferencePanes/Classic.prefPane*' './System/Library/CoreServices/Menu Extras/Classic.menu*' >/dev/null 2>&1)
@@ -56,9 +47,9 @@ get() {
   export) cp "$1" "$O" || fail "Couldn't copy the export."; rm -rf "$W"; echo "PROGRESS 100"; return ;;
   disc*)
     echo "SAY Unpacking Classic from the Tiger disc"
-    L=`language_packages`
-    unpack 0 80 "$S/$P/Essentials.pkg" 2>&1 1>/dev/null
-    for l in $L; do [ -f "$S/$P/$l.pkg/Contents/Archive.pax.gz" ] && { echo "SAY Unpacking Classic's $l texts"; unpack 80 90 "$S/$P/$l.pkg" 2>&1 1>/dev/null; }; done
+    unpack 0 55 "$S/$P/Essentials.pkg" 2>&1 1>/dev/null
+    echo "SAY Unpacking Classic's files for other languages"; i=0
+    for l in $LANGUAGES; do f=$((55 + i * 5 / 2)); i=$((i + 1)); [ -f "$S/$P/$l.pkg/Contents/Archive.pax.gz" ] && unpack $f $((55 + i * 5 / 2)) "$S/$P/$l.pkg" 2>&1 1>/dev/null; done
     R="$W/x" ;;
   disk*) echo "SAY Copying Classic from the disk with Tiger"; R=$S ;;
   intel*) fail "This Tiger disc came with an Intel Mac. It doesn't have Classic." ;;

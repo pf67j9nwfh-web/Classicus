@@ -1,44 +1,85 @@
-#!/bin/sh
-# classicus-paper: CUPS backend of the simulated printer "Classicus Paper" (part of Classicus).
+#!/usr/bin/python
+# classicus-paper: CUPS backend of the simulated printer "Classicus Paper" (part of Classicus), on PowerPC Macs with Mac OS X 10.4 or 10.5.
 # Instead of printing, it puts each job as a PDF, one page per sheet, into /Users/Shared/Classicus Paper and opens it
 # for the user who printed. CUPS has already applied the paper size, page range, copies and layout by then.
 #   classicus-paper job user title copies options [file]
-PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
-if [ $# = 0 ]; then echo 'direct classicus-paper:/tray "Classicus Paper" "Classicus Paper (prints to PDF)" "MFG:Classicus;MDL:Paper;CMD:PDF;"'; exit 0; fi
-[ $# -ge 5 ] || { echo "Usage: classicus-paper job user title copies options [file]" >&2; exit 1; }
-J=$1; U=$2; T=$3; C=1; O="/Users/Shared/Classicus Paper"
-echo "STATE: +connecting-to-device" >&2
-mkdir -p "$O" 2>/dev/null; chmod 1777 "$O" 2>/dev/null
-[ -d "$O" ] || { echo "ERROR: The folder $O can't be made" >&2; exit 1; }
-# LaserWriter 8's jobs from Mac OS 9 are all called TemporaryCustom_PS_File; the document's title is inside: (SimpleText: Letter)
-case "$T" in TemporaryCustom_PS_File*)
-  D=`head -c 8192 "/var/spool/cups/d\`printf %05d $J\`-001" 2>/dev/null | tr '\r' '\n' | sed -n 's/^%%Title: *//p' | head -1 | sed -e 's/^(//' -e 's/) *$//' -e 's/\\\\\([()]\)/\1/g'`
-  C=`head -c 8192 "/var/spool/cups/d\`printf %05d $J\`-001" 2>/dev/null | tr '\r' '\n' | sed -n 's/^%RBINumCopies: *\([0-9]*\).*/\1/p' | head -1`
-  [ -n "$D" ] && T=${D#*: } || T="Mac OS 9 document" ;;
-esac
-# a file name from the title: no path, no leading dot, not too long
-N=`printf %s "$T" | tr '/:\r\n\t' '-----' | sed 's/^[. ]*//' | cut -c1-80`; [ -n "$N" ] || N=Untitled
-F="$O/$N.pdf"; i=2; while [ -e "$F" ]; do F="$O/$N $i.pdf"; i=$((i + 1)); done
-echo "STATE: -connecting-to-device" >&2; echo "INFO: Putting $N on paper" >&2
-if [ -n "$6" ]; then cat "$6" > "$F"; else cat > "$F"; fi || { echo "ERROR: $F can't be written" >&2; rm -f "$F"; exit 1; }
-case "`head -c 5 "$F"`" in %PDF-) ;; *) echo "ERROR: The job wasn't a PDF file" >&2; rm -f "$F"; exit 4 ;; esac
-# a PostScript printer makes the copies LaserWriter 8 asks for itself; the PDF has one set
-if [ "${C:-1}" -gt 1 ] && [ "$C" -le 100 ]; then python - "$F" $C <<'PY' || echo "DEBUG: copies weren't added" >&2
-import sys
-from Quartz import PDFDocument
-from Foundation import NSURL
-u = NSURL.fileURLWithPath_(sys.argv[1].decode('utf-8')); d = PDFDocument.alloc().initWithURL_(u); n = d.pageCount()
-for c in range(1, int(sys.argv[2])):
-    o = PDFDocument.alloc().initWithURL_(u)
-    for i in range(n): d.insertPage_atIndex_(o.pageAtIndex_(i), d.pageCount())
-data = d.dataRepresentation(); open(sys.argv[1], 'wb').write(str(buffer(data)))
-PY
-fi
-chown "$U" "$F" 2>/dev/null; chmod 600 "$F"
-# show it, if the user who printed is the one at the screen
-if [ "`stat -f %Su /dev/console`" = "$U" ]; then
-  P=`ps axo pid,comm | awk '/loginwindow$/{print $1; exit}'`
-  [ -n "$P" ] && launchctl bsexec $P sudo -u "$U" open -a Preview "$F" >&2 || echo "DEBUG: couldn't open Preview" >&2
-fi
-echo "INFO: Ready" >&2
-exit 0
+import sys, os, re, pwd
+os.environ['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+def say(s): sys.stderr.write(s + '\n'); sys.stderr.flush()
+if len(sys.argv) == 1:
+    print 'direct classicus-paper:/tray "Classicus Paper" "Classicus Paper (prints to PDF)" "MFG:Classicus;MDL:Paper;CMD:PDF;"'; sys.exit(0)
+if len(sys.argv) < 6: say('Usage: classicus-paper job user title copies options [file]'); sys.exit(1)
+job, user, t = sys.argv[1:4]; copies = 1; O = '/Users/Shared/Classicus Paper'; who = None
+try: who = pwd.getpwnam(user)
+except KeyError: pass
+say('STATE: +connecting-to-device')
+if not os.path.islink(O):
+    try: os.mkdir(O)
+    except OSError: pass
+if os.path.islink(O) or not os.path.isdir(O): say("ERROR: The folder %s can't be made" % O); sys.exit(1)
+os.chmod(O, 01777)
+def text(s, codec):
+    try: return s.decode(codec, 'replace')
+    except LookupError:      # 10.4's Python doesn't know these
+        w, r = os.popen2(['/usr/bin/iconv', '-c', '-f', codec.upper(), '-t', 'UTF-8']); w.write(s); w.close(); return r.read().decode('utf-8', 'replace')
+if t.startswith('TemporaryCustom_PS_File'):
+    # LaserWriter 8 calls every job from Mac OS 9 this. The document's title is inside: (SimpleText: Letter), in the encoding of that
+    # Mac OS 9 (Classic leaves the number of its script in /tmp) and with \nnn for what isn't ASCII. So is the number of copies.
+    try: h = open('/var/spool/cups/d%05d-001' % int(job)).read(16384)
+    except (IOError, ValueError): h = ''
+    c = 0; t = u''
+    try: c = who and int(open('/tmp/classicus-%d.script' % who[2]).read(8)) or 0
+    except (IOError, ValueError): pass
+    m = re.search(r'%RBINumCopies: *(\d+)', h); copies = m and min(int(m.group(1)), 100) or 1
+    m = re.search(r'%%Title: *([^\r\n]*)', h)
+    if m:
+        s = re.sub(r'\\([0-7]{1,3}|.)', lambda x: x.group(1)[0] in '01234567' and chr(int(x.group(1), 8) & 255) or x.group(1), re.sub(r'^\(|\) *$', '', m.group(1)))
+        t = text(s, {1: 'cp932', 2: 'cp950', 3: 'cp949', 6: 'mac_greek', 7: 'mac_cyrillic', 25: 'gbk', 29: 'mac_latin2'}.get(c, 'mac_roman'))
+        t = re.sub(u'^[A-Z][^:/]{0,30}: +', u'', t)
+    t = t or u'Mac OS 9 document'
+else: t = text(t, 'utf-8')
+n = re.sub(u'[/:\r\n\t]', u'-', t).strip(u'. ')[:80] or u'Untitled'      # a file name: no path, no leading dot, not too long
+k = 1; f = -1
+while f < 0:
+    p = os.path.join(O, (k > 1 and u'%s %d' % (n, k) or n).encode('utf-8') + '.pdf'); k += 1
+    try: f = os.open(p, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0600)
+    except OSError, e:
+        if e.errno != 17: say("ERROR: %s can't be made" % p); sys.exit(1)
+say('STATE: -connecting-to-device'); say('INFO: Putting %s on paper' % n.encode('utf-8'))
+i = len(sys.argv) > 6 and os.open(sys.argv[6], os.O_RDONLY) or 0; first = ''
+try:
+    while 1:
+        d = os.read(i, 65536)
+        if not d: break
+        first = first or d[:5]
+        while d: d = d[os.write(f, d):]
+except OSError, e: say("ERROR: %s can't be written" % p); os.remove(p); sys.exit(1)
+os.close(f)
+if first != '%PDF-': say("ERROR: The job wasn't a PDF file"); os.remove(p); sys.exit(os.uname()[2] >= '9' and 5)     # drop it (10.5: 5 is "cancel"; 10.4 would stop the printer at anything but 0)
+if copies > 1:      # a PostScript printer makes the copies that LaserWriter 8 asks for itself; the PDF has one set
+    try:
+        from Quartz import PDFDocument
+        from Foundation import NSURL
+        u = NSURL.fileURLWithPath_(p.decode('utf-8')); d = PDFDocument.alloc().initWithURL_(u); c = d.pageCount()
+        for x in range(1, copies):
+            o = PDFDocument.alloc().initWithURL_(u)
+            for y in range(c): d.insertPage_atIndex_(o.pageAtIndex_(y), d.pageCount())
+        data = d.dataRepresentation(); open(p, 'wb').write(str(buffer(data)))
+    except ImportError:      # 10.4 has this instead
+        try:
+            from CoreGraphics import CGDataProviderCreateWithFilename, CGPDFDocumentCreateWithProvider, CGPDFContextCreateWithFilename
+            d = CGPDFDocumentCreateWithProvider(CGDataProviderCreateWithFilename(p)); w = p + '.new'; o = CGPDFContextCreateWithFilename(w, d.getMediaBox(1))
+            for x in range(copies):
+                for y in range(1, d.getNumberOfPages() + 1): r = d.getMediaBox(y); o.beginPage(r); o.drawPDFDocument(r, d, y); o.endPage()
+            o.finish(); os.rename(w, p); os.chmod(p, 0600)
+        except Exception, e: say("DEBUG: copies weren't added: %s" % e)
+    except Exception: say("DEBUG: copies weren't added")
+if who:
+    os.chown(p, who[2], who[3])
+    if os.stat('/dev/console').st_uid == who[2]:      # show it, if the user who printed is the one at the screen
+        a = ['sudo', '-u', user, 'env', '-i', 'PATH=/usr/bin:/bin', 'USER=' + user, 'HOME=' + who[5], 'open', '-a', 'Preview', p]     # CUPS's CFProcessPath would mislead open
+        if os.uname()[2] >= '9':      # 10.5 keeps the login session to itself
+            for l in os.popen('ps axo pid,comm'):
+                if l.rstrip().endswith('/loginwindow'): a = ['launchctl', 'bsexec', l.split()[0]] + a; break
+        if os.spawnvp(os.P_WAIT, a[0], a): say("DEBUG: couldn't open Preview")
+say('INFO: Ready'); sys.exit(0)

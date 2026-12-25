@@ -8,8 +8,22 @@
 #include <Security/Authorization.h>
 #include <unistd.h>
 
-#define BIN @"/Library/Classicus/bin/"
+#ifdef CLASSICUS_INTEL
+#define BIN(n) [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:n]
+#define KIT BIN(@"Tiger Export Kit")
+#define MACNAME @"this Mac"
+#define OS9PLACE @"a disk of its own or this Mac's startup disk"
+#define LOGFILE [@"~/Library/Logs/Classicus Setup.log" stringByExpandingTildeInPath]
+NSString *Support(void) { return [@"~/Library/Application Support/Classicus" stringByExpandingTildeInPath]; }
+#else
+#define BIN(n) (@"/Library/Classicus/bin/" n)
+#define KIT @"/Library/Classicus/Export Kits/Tiger Export Kit"
+#define MACNAME @"this Mac"
+#define OS9PLACE @"this Mac's startup disk"
+#define LOGFILE @"/var/log/classicus_install.log"
 #define CSAPP @"/System/Library/CoreServices/Classic Startup.app/Contents/"
+#endif
+#define THISAPP [[NSBundle mainBundle] bundlePath]
 #define OS9_URL @"http://www.macintoshrepository.org/1262-mac-os-9-2-2-classic-multilingual-dvd-installer-for-panther-and-tiger"
 enum { WELCOME, TIGER, MACOS9, INSTALL, DONE, NPAGES };
 static NSString *kNames[NPAGES] = { @"Welcome", @"Tiger", @"Mac OS 9", @"Install", @"Done" };
@@ -17,92 +31,21 @@ static NSString *kNames[NPAGES] = { @"Welcome", @"Tiger", @"Mac OS 9", @"Install
 BOOL ClassicInstalled(void)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
+#ifdef CLASSICUS_INTEL
+    return [fm fileExistsAtPath:[Support() stringByAppendingPathComponent:@"Classic Startup.app/Contents/Resources/TruBlueEnvironment.orig"]];
+#else
     return [fm fileExistsAtPath:CSAPP @"MacOS/Classic Startup.tiger"] && [fm fileExistsAtPath:CSAPP @"Resources/TruBlueEnvironment.orig"];
+#endif
 }
-/* ---- Mac OS 9 System Folders on this Mac's disks ----
-   Any name, any disk Classic can write to. The Finder file is called Finder in every language; the System file isn't, so go by its type. */
-static OSType ItemType(NSString *p)
+#include "Folders.m"
+NSString *ClassicLacksLanguage(void)
 {
-    FSRef r; FSCatalogInfo ci;
-    if (FSPathMakeRef((const UInt8 *)[p fileSystemRepresentation], &r, NULL) || FSGetCatalogInfo(&r, kFSCatInfoFinderInfo | kFSCatInfoNodeFlags, &ci, NULL, NULL, NULL) || (ci.nodeFlags & kFSNodeIsDirectoryMask)) return 0;
-    return ((FileInfo *)ci.finderInfo)->fileType;
+#ifdef CLASSICUS_INTEL
+    return MissingLanguage([Support() stringByAppendingPathComponent:@"Classic Startup.app"]);
+#else
+    return MissingLanguage(@"/System/Library/CoreServices/Classic Startup.app");
+#endif
 }
-static NSString *SystemFile(NSString *folder)
-{
-    NSEnumerator *e; NSString *n;
-    if (ItemType([folder stringByAppendingPathComponent:@"Finder"]) != 'FNDR') return nil;
-    if (ItemType(n = [folder stringByAppendingPathComponent:@"System"]) == 'zsys') return n;
-    for (e = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:NULL] objectEnumerator]; (n = [e nextObject]); )
-        if (ItemType([folder stringByAppendingPathComponent:n]) == 'zsys') return [folder stringByAppendingPathComponent:n];
-    return nil;
-}
-static BOOL Writable(NSString *p) { struct statfs f; return !statfs([p fileSystemRepresentation], &f) && !(f.f_flags & MNT_RDONLY) && !strcmp(f.f_fstypename, "hfs"); }
-/* its version, as in 0x0922, or 0 */
-static int SystemVersion(NSString *folder)
-{
-    FSRef r; ResFileRefNum f, old = CurResFile(); Handle h; int v = 0; NSString *s = SystemFile(folder);
-    if (!s || FSPathMakeRef((const UInt8 *)[s fileSystemRepresentation], &r, NULL)) return 0;
-    SetResLoad(false); f = FSOpenResFile(&r, fsRdPerm); SetResLoad(true);
-    if (f != -1) { UseResFile(f); if ((h = Get1Resource('vers', 1)) && GetHandleSize(h) >= 2) v = (((unsigned char *)*h)[0] << 8) | ((unsigned char *)*h)[1]; CloseResFile(f); }
-    UseResFile(old); return v;
-}
-static NSString *VersionText(int v) { return !v ? @"Mac OS 9" : v & 15 ? [NSString stringWithFormat:@"Mac OS %x.%x.%x", v >> 8, (v >> 4) & 15, v & 15] : [NSString stringWithFormat:@"Mac OS %x.%x", v >> 8, (v >> 4) & 15]; }
-static NSString *Volume(NSString *p)     /* the name of the disk a path is on */
-{
-    FSRef r; FSCatalogInfo ci; HFSUniStr255 n;
-    if (FSPathMakeRef((const UInt8 *)[p fileSystemRepresentation], &r, NULL) || FSGetCatalogInfo(&r, kFSCatInfoVolume, &ci, NULL, NULL, NULL) || FSGetVolumeInfo(ci.volume, 0, NULL, kFSVolInfoNone, NULL, &n, NULL)) return @"";
-    return [NSString stringWithCharacters:n.unicode length:n.length];
-}
-/* System Folders in p: p itself, or down to depth levels in it */
-static void FindSystemFolders(NSString *p, int depth, NSMutableArray *a)
-{
-    NSFileManager *fm = [NSFileManager defaultManager]; NSEnumerator *e; NSString *n, *q;
-    if (SystemFile(p)) { if (![a containsObject:p]) [a addObject:p]; return; }
-    if (!depth) return;
-    for (e = [[fm contentsOfDirectoryAtPath:p error:NULL] objectEnumerator]; (n = [e nextObject]); ) {
-        if ([n hasPrefix:@"."] || [[n pathExtension] isEqualToString:@"app"] || [[n pathExtension] isEqualToString:@"pkg"] || ([p isEqualToString:@"/"] && [[NSArray arrayWithObjects:@"net", @"home", @"dev", @"Network", @"Volumes", nil] containsObject:n])) continue;
-        q = [p stringByAppendingPathComponent:n];
-        if ([[[fm fileAttributesAtPath:q traverseLink:NO] fileType] isEqualToString:NSFileTypeDirectory]) FindSystemFolders(q, depth - 1, a);
-    }
-}
-static NSString *ChosenSystemFolder(void)     /* as the Classic pane saves it; it may be on a disk that isn't there */
-{
-    NSDictionary *d = [(id)CFPreferencesCopyValue(CFSTR("SystemFolder"), CFSTR("com.apple.Classic"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) autorelease];
-    NSString *p = [d isKindOfClass:[NSDictionary class]] ? [d objectForKey:@"FullPath"] : nil; return [p isKindOfClass:[NSString class]] ? p : nil;
-}
-NSArray *SystemFolders(void)     /* that Classic can use, the chosen one first */
-{
-    NSMutableArray *a = [NSMutableArray array]; NSEnumerator *e; NSString *v = ChosenSystemFolder(); int i;
-    if (v) FindSystemFolders(v, 0, a);
-    FindSystemFolders(@"/System Folder", 0, a); FindSystemFolders(@"/", 1, a);
-    for (e = [[[NSWorkspace sharedWorkspace] mountedLocalVolumePaths] objectEnumerator]; (v = [e nextObject]); ) if (![v isEqualToString:@"/"] && Writable(v)) FindSystemFolders(v, 1, a);
-    for (i = [a count] - 1; i >= 0; i--) { int n = SystemVersion([a objectAtIndex:i]); if (n && n < 0x0910) [a removeObjectAtIndex:i]; }
-    return a;
-}
-BOOL MacOS9Installed(void)
-{
-    NSString *c = ChosenSystemFolder(); NSDictionary *d; NSData *al; Handle h = NULL; FSRef r; Boolean ch; OSStatus e;
-    if ((c && SystemFile(c)) || [SystemFolders() count]) return YES;
-    /* the chosen one may be on a disk or disk image that its alias can mount (Classic Startup does the same) */
-    d = [(id)CFPreferencesCopyValue(CFSTR("SystemFolder"), CFSTR("com.apple.Classic"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) autorelease];
-    al = c ? [d objectForKey:@"AliasRecord"] : nil;
-    if (![al isKindOfClass:[NSData class]] || PtrToHand([al bytes], &h, [al length])) return NO;
-    e = FSResolveAliasWithMountFlags(NULL, (AliasHandle)h, &r, &ch, 0); DisposeHandle(h); return e == noErr;
-}
-/* choose a System Folder, exactly as the Classic pane does */
-void UseSystemFolder(NSString *p)
-{
-    FSRef r; FSCatalogInfo ci; AliasHandle al = NULL; struct statfs f; NSDictionary *d; NSNumber *dir, *vol; CFStringRef app = CFSTR("com.apple.Classic");
-    if (FSPathMakeRef((const UInt8 *)[p fileSystemRepresentation], &r, NULL) || FSGetCatalogInfo(&r, kFSCatInfoNodeID | kFSCatInfoVolume, &ci, NULL, NULL, NULL) || FSNewAlias(NULL, &r, &al) || statfs([p fileSystemRepresentation], &f)) return;
-    dir = [NSNumber numberWithUnsignedInt:ci.nodeID]; vol = [NSNumber numberWithInt:ci.volume];
-    d = [NSDictionary dictionaryWithObjectsAndKeys:[NSData dataWithBytes:*al length:GetHandleSize((Handle)al)], @"AliasRecord", p, @"FullPath", [NSString stringWithUTF8String:f.f_mntfromname], @"DeviceName", dir, @"DirID", vol, @"VRefNum", nil];
-    DisposeHandle((Handle)al);
-    CFPreferencesSetValue(CFSTR("SystemFolder"), (CFDictionaryRef)d, app, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-    CFPreferencesSetValue(CFSTR("BlessedDirID"), (CFNumberRef)dir, app, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-    CFPreferencesSetValue(CFSTR("SystemVRefNum"), (CFNumberRef)vol, app, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-    CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-}
-void ChooseSystemFolderIfNone(void) { NSArray *a; if (!ChosenSystemFolder() && [(a = SystemFolders()) count]) UseSystemFolder([a objectAtIndex:0]); }
 static NSString *Run(NSString *tool, NSArray *args)     /* output of a short command */
 {
     NSTask *t = [[[NSTask alloc] init] autorelease]; NSPipe *p = [NSPipe pipe]; NSData *d;
@@ -112,13 +55,24 @@ static NSString *Run(NSString *tool, NSArray *args)     /* output of a short com
     return [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease];
 }
 
+#ifdef CLASSICUS_INTEL
+void MountMacOS9(void)      /* the disk image that Setup makes for Mac OS 9 ("Mac OS 9.sparseimage", or with a number if there was one already) */
+{
+    NSString *c = ChosenSystemFolder(), *n; NSEnumerator *e; NSArray *a; if (c && SystemFile(c)) return;
+    a = [[[NSFileManager defaultManager] directoryContentsAtPath:Support()] sortedArrayUsingSelector:@selector(compare:)];
+    for (e = [a objectEnumerator]; (n = [e nextObject]); ) if ([n hasPrefix:@"Mac OS 9"] && [[n pathExtension] isEqualToString:@"sparseimage"]) {
+        Run(@"/usr/bin/hdiutil", [NSArray arrayWithObjects:@"attach", @"-noverify", [Support() stringByAppendingPathComponent:n], nil]);
+        if (!c || SystemFile(c)) return;
+    }
+}
+#endif
 /* ---- views ---- */
 @interface SetupBackground : NSView { @public int page; NSImage *icon; } @end
 @implementation SetupBackground
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)r
 {
-    NSRect b = [self bounds], s = b; int i; NSGradient *g;
+    NSRect b = [self bounds], s = b; int i; id g;
     [[NSColor whiteColor] set]; NSRectFill(b);
     s.size.width = 196; [[NSColor colorWithCalibratedRed:.839 green:.866 blue:.898 alpha:1] set]; NSRectFill(s);
     [[NSColor colorWithCalibratedWhite:.65 alpha:1] set]; NSRectFill(NSMakeRect(196, 0, 1, b.size.height));
@@ -127,7 +81,7 @@ static NSString *Run(NSString *tool, NSArray *args)     /* output of a short com
     [@"Classicus Setup" drawAtPoint:NSMakePoint(20, 96) withAttributes:[NSDictionary dictionaryWithObjectsAndKeys:[NSFont boldSystemFontOfSize:14], NSFontAttributeName, nil]];
     for (i = 0; i < NPAGES; i++) {
         NSRect row = NSMakeRect(0, 132 + i * 28, 196, 24), c = NSMakeRect(20, 136 + i * 28, 16, 16); BOOL cur = i == page; NSColor *tc; NSString *n;
-        if (cur) { g = [[[NSGradient alloc] initWithStartingColor:[NSColor colorWithCalibratedRed:.36 green:.58 blue:.84 alpha:1] endingColor:[NSColor colorWithCalibratedRed:.10 green:.34 blue:.70 alpha:1]] autorelease]; [g drawInRect:row angle:90]; }
+        if (cur) { [[NSColor colorWithCalibratedRed:.23 green:.46 blue:.77 alpha:1] set]; NSRectFill(row); g = [[(id)[NSClassFromString(@"NSGradient") alloc] initWithStartingColor:[NSColor colorWithCalibratedRed:.36 green:.58 blue:.84 alpha:1] endingColor:[NSColor colorWithCalibratedRed:.10 green:.34 blue:.70 alpha:1]] autorelease]; [g drawInRect:row angle:90]; }
         tc = cur ? [NSColor whiteColor] : i < page ? [NSColor blackColor] : [NSColor colorWithCalibratedWhite:.45 alpha:1];
         [(i < page ? [NSColor colorWithCalibratedRed:.25 green:.62 blue:.22 alpha:1] : cur ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:.55 alpha:1]) set];
         [[NSBezierPath bezierPathWithOvalInRect:c] fill];
@@ -233,7 +187,12 @@ static NSImage *NamedIcon(NSString *n)
     page = [[[SetupPage alloc] initWithFrame:NSMakeRect(197, 0, 547, 429)] autorelease]; [back addSubview:page];
     nextButton = [self button:fwd action:@selector(next:) x:730 y:440 in:back]; [nextButton setKeyEquivalent:@"\r"];
     backButton = [self button:n == DONE ? @"Close" : @"Go Back" action:@selector(previous:) x:[nextButton frame].origin.x y:440 in:back];
-    if (n == WELCOME) [backButton setHidden:YES];
+    if (n == WELCOME) {
+        [backButton setHidden:YES];
+#ifdef CLASSICUS_INTEL
+        if (ClassicInstalled()) { [backButton removeFromSuperview]; backButton = [self button:@"Remove Classicus\u2026" action:@selector(removeAll:) x:[nextButton frame].origin.x y:440 in:back]; [backButton setTarget:[NSApp delegate]]; }
+#endif
+    }
     if (n == WELCOME) [self pageWelcome]; else if (n == TIGER) [self pageTiger]; else if (n == MACOS9) [self pageMacOS9]; else if (n == INSTALL) [self pageInstall]; else [self pageDone];
     [back setNeedsDisplay:YES];
 }
@@ -247,10 +206,14 @@ static NSImage *NamedIcon(NSString *n)
 
 - (void)pageWelcome
 {
-    [self head:@"Welcome to Classicus!" text:@"Classicus brings the Classic environment back, so Mac OS 9 applications run next to your Mac OS X applications on Leopard. Setup needs two things from you:"];
+    [self head:@"Welcome to Classicus!" text:@"Classicus brings the Classic environment back, so Mac OS 9 applications run next to your Mac OS X applications on " MACNAME @". Setup needs two things from you:"];
     [self card:NSMakeRect(24, 116, 498, 66) image:NamedIcon(@"DVD") title:@"Mac OS X 10.4 Tiger, for its Classic environment" text:@"The Tiger install DVD, a disc image of it (.iso, .cdr, .dmg or .toast), a disk with Tiger on it, or an export from a Mac that runs Tiger." zone:NO];
     [self card:NSMakeRect(24, 190, 498, 66) image:NamedIcon(@"GenericFolderIcon") title:@"A Mac OS 9 System Folder" text:@"If a disk of this Mac has one, Setup finds it. If not, Setup can install it from a Mac OS 9 package, or you can skip that." zone:NO];
+#ifdef CLASSICUS_INTEL
+    [self card:NSMakeRect(24, 264, 498, 66) image:NamedIcon(@"HomeFolderIcon") title:@"No administrator password" text:@"Everything goes into the Library folder of your home folder. Mac OS X itself isn't changed, and this Setup can take everything out again later." zone:NO];
+#else
     [self card:NSMakeRect(24, 264, 498, 66) image:NamedIcon(@"LockedIcon") title:@"An administrator password" text:@"Classic is a part of the system. Classicus can be removed again completely; your files and Mac OS 9 are left alone." zone:NO];
+#endif
     [self label:@"Classicus itself contains no Apple software. This takes a few minutes." frame:NSMakeRect(24, 342, 496, 18) size:11 bold:NO color:GREY];
 }
 
@@ -260,7 +223,9 @@ static NSImage *NamedIcon(NSString *n)
     if (tigerPath) {
         NSString *v = [tigerKind length] > 5 ? [tigerKind substringFromIndex:5] : @"", *n = tigerName ? tigerName : [tigerPath lastPathComponent];
         [zone setImage:FileIcon(tigerIcon ? tigerIcon : tigerPath) title:n text:[tigerKind hasPrefix:@"disc"] ? [NSString stringWithFormat:@"Mac OS X %@ install disc. It has Classic.", v] : [tigerKind hasPrefix:@"disk"] ? [NSString stringWithFormat:@"A disk with Mac OS X %@. It has Classic.", v] : @"An export from a Mac with Tiger." state:1];
-    } else if (ClassicInstalled()) [zone setImage:NamedIcon(@"GenericApplicationIcon") title:@"The Classic environment is already installed" text:@"Just continue. To install it again, drop a Tiger disc here." state:1];
+    } else if (ClassicInstalled() && ClassicLacksLanguage()) [zone setImage:NamedIcon(@"DVD") title:[NSString stringWithFormat:@"Drop the Tiger install disc here, for %@", ClassicLacksLanguage()]
+            text:[NSString stringWithFormat:@"Mac OS 9 on this Mac is in %@, and Classic needs its %@ files as well. They are on every Tiger install disc for PowerPC Macs, in any language.", ClassicLacksLanguage(), ClassicLacksLanguage()] state:0];
+    else if (ClassicInstalled()) [zone setImage:NamedIcon(@"GenericApplicationIcon") title:@"The Classic environment is already installed" text:@"Just continue. To install it again, drop a Tiger disc here." state:1];
     else [zone setImage:NamedIcon(@"DVD") title:@"Drop the Tiger disc or disc image here" text:@"The disc itself, a disc image (.iso, .cdr, .dmg, .toast), a disk with Tiger, or \u201cClassicus Tiger Export.cpgz\u201d" state:0];
     [nextButton setEnabled:tigerPath != nil || ClassicInstalled()];
 }
@@ -275,8 +240,8 @@ static NSImage *NamedIcon(NSString *n)
     [self tigerState];
     if (!tigerPath && !ClassicInstalled()) [self performSelector:@selector(scan) withObject:nil afterDelay:0.1];
 }
-- (void)showKit:(id)s { [[NSWorkspace sharedWorkspace] selectFile:@"/Library/Classicus/Export Kits/Tiger Export Kit" inFileViewerRootedAtPath:@""]; }
-static NSString *CheckTiger(NSString *p) { NSString *k = Run(@"/bin/sh", [NSArray arrayWithObjects:BIN @"classicus-tiger", @"check", p, nil]); return [k stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]; }
+- (void)showKit:(id)s { [[NSWorkspace sharedWorkspace] selectFile:KIT inFileViewerRootedAtPath:@""]; }
+static NSString *CheckTiger(NSString *p) { NSString *k = Run(@"/bin/sh", [NSArray arrayWithObjects:BIN(@"classicus-tiger"), @"check", p, nil]); return [k stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]; }
 
 /* ---- Mac OS 9 ----
    What a dropped item is good for: "use" a System Folder that stays where it is; "folder" one on a read-only disk, to copy; "pkg" an
@@ -293,7 +258,7 @@ static NSString *CheckMacOS9(NSString *p)
         if (Writable(f)) return [@"use:" stringByAppendingString:f];
         if (![fm fileExistsAtPath:[p stringByAppendingPathComponent:@"Mac OS Install"]] && ![fm fileExistsAtPath:[p stringByAppendingPathComponent:@"Software Installers"]]) return [@"folder:" stringByAppendingString:f];
     }
-    k = [Run(@"/usr/bin/python", [NSArray arrayWithObjects:BIN @"classicus-os9", @"look", p, nil]) stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    k = [Run(@"/usr/bin/python", [NSArray arrayWithObjects:BIN(@"classicus-os9"), @"look", p, nil]) stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
     if ([k hasPrefix:@"pkg:"] || [k hasPrefix:@"arc"] || [k hasPrefix:@"sit:"]) return k;
     return [a count] ? @"cd:" : nil;
 }
@@ -306,11 +271,11 @@ static NSString *Where(NSString *f) { return [NSString stringWithFormat:@"\u201c
     if (use) {
         [zone setImage:NamedIcon(@"SystemFolderIcon") title:[VersionText(SystemVersion(use)) stringByAppendingString:@" is already there"] text:[Where(use) stringByAppendingString:@". There is nothing to install, just continue."] state:1];
         if (![have containsObject:use]) have = [[NSArray arrayWithObject:use] arrayByAddingObjectsFromArray:have];
-    } else if (os9Path) [zone setImage:FileIcon(os9Path) title:[os9Path lastPathComponent] text:[os9Kind isEqualToString:@"folder"] ? [NSString stringWithFormat:@"%@, %@. Setup copies it to this Mac's startup disk.", VersionText(SystemVersion(os9Path)), Where(os9Path)] : @"This has Mac OS 9 in it. Setup installs it on this Mac's startup disk." state:1];
+    } else if (os9Path) [zone setImage:FileIcon(os9Path) title:[os9Path lastPathComponent] text:[os9Kind isEqualToString:@"folder"] ? [NSString stringWithFormat:@"%@, %@. Setup copies it to " OS9PLACE @".", VersionText(SystemVersion(os9Path)), Where(os9Path)] : @"This has Mac OS 9 in it. Setup installs it on " OS9PLACE @"." state:1];
     else [zone setImage:NamedIcon(@"GenericFolderIcon") title:@"Drop Mac OS 9 here" text:@"A Mac OS 9 installer package, also zipped or on a disc image, or a disk or folder with a System Folder" state:0];
-    [popup removeFromSuperview]; popup = nil;
+    [popup removeFromSuperview]; popup = nil;     /* never released: 10.4 still sends it a message after its action, and would crash */
     if (use && [have count] > 1) {      /* several: choose one */
-        popup = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(22, 207, 390, 26) pullsDown:NO] autorelease]; [popup setFont:[NSFont systemFontOfSize:12]];
+        popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(22, 207, 390, 26) pullsDown:NO]; [popup setFont:[NSFont systemFontOfSize:12]];
         for (i = 0; i < [have count]; i++) { NSString *f = [have objectAtIndex:i];
             [[popup menu] addItemWithTitle:[NSString stringWithFormat:@"%@: %@ (%@)", Volume(f), [f lastPathComponent], VersionText(SystemVersion(f))] action:NULL keyEquivalent:@""]; [[popup lastItem] setRepresentedObject:f]; if ([f isEqualToString:use]) [popup selectItem:[popup lastItem]]; }
         [popup setTarget:self]; [popup setAction:@selector(pickFolder:)]; [page addSubview:popup];
@@ -431,8 +396,10 @@ static NSString *Where(NSString *f) { return [NSString stringWithFormat:@"\u201c
 }
 - (void)os9:(NSString *)k shown:(NSString *)shown
 {
+#ifndef CLASSICUS_INTEL
     if (([k hasPrefix:@"pkg:"] || [k hasPrefix:@"arc:"]) && SystemFile(@"/System Folder")) {     /* it would be mixed into that one */
         [self wrong:shown text:@"The startup disk already has a System Folder, and installing would mix the two. Click Skip to keep it, or rename it first and choose this again."]; [self os9Button]; return; }
+#endif
     if ([self good:k]) { [self takeMacOS9:k]; return; }
     [self wrong:shown text:[k hasPrefix:@"cd:"] ? @"This is a Mac OS 9 install CD. Only a Mac that starts up from it can install it. Please use a Mac OS 9 installer package, or a System Folder that has been installed."
         : [k hasPrefix:@"old:"] ? [NSString stringWithFormat:@"This is %@. Classic needs Mac OS 9.1 or later.", [k substringFromIndex:4]]
@@ -441,24 +408,53 @@ static NSString *Where(NSString *f) { return [NSString stringWithFormat:@"\u201c
 }
 
 /* ---- installing ---- */
+#ifdef CLASSICUS_INTEL
+static BOOL HasPaper(void)      /* nothing to offer: it's there, or this user may not add printers */
+{
+    return [Run(@"/usr/bin/lpstat", [NSArray arrayWithObject:@"-v"]) rangeOfString:@"127.0.0.1:29105"].length != 0
+        || ![[Run(@"/usr/bin/id", [NSArray arrayWithObject:@"-Gn"]) componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] containsObject:@"admin"];
+}
+#else
 static BOOL HasPaper(void) { return [Run(@"/usr/bin/lpstat", [NSArray arrayWithObject:@"-v"]) rangeOfString:@"classicus-paper:"].length != 0; }
+#endif
+#ifdef CLASSICUS_INTEL
+static BOOL DiskFree(void)      /* Mac OS 9 could go directly on the startup disk */
+{
+    NSFileManager *m = [NSFileManager defaultManager];
+    return [m isWritableFileAtPath:@"/"] && ![m fileExistsAtPath:@"/System Folder"] && ![m fileExistsAtPath:@"/Applications (Mac OS 9)"];
+}
+- (void)place:(id)s { wantDisk = [s indexOfSelectedItem] == 1; }
+#endif
 - (void)paper:(id)s { wantPaper = [s state] == NSOnState; }
 - (void)pageInstall
 {
     NSString *t = tigerPath ? [NSString stringWithFormat:@"From %@", tigerName ? tigerName : [tigerPath lastPathComponent]] : @"Already installed. Classicus's own parts are put in place again.";
     BOOL use = os9Path && [os9Kind isEqualToString:@"use"];
     NSString *o = use ? [NSString stringWithFormat:@"%@, %@", VersionText(SystemVersion(os9Path)), Where(os9Path)] : os9Path ? [NSString stringWithFormat:@"From %@", [os9Path lastPathComponent]] : MacOS9Installed() ? @"Already on this Mac" : @"Skipped. Classic can't start until this Mac has a System Folder; open Setup again when you have one.";
-    [self head:@"Ready to Install" text:@"Setup will now install Classic for everyone who uses this Mac. The Finder and the Dock restart at the end, which takes a few seconds."];
+    [self head:@"Ready to Install" text:
+#ifdef CLASSICUS_INTEL
+        @"Setup will now install Classic for you, in the Library folder of your home folder. Nothing in Mac OS X itself is changed."];
+#else
+        @"Setup will now install Classic for everyone who uses this Mac. The Finder and the Dock restart at the end, which takes a few seconds."];
+#endif
     [self card:NSMakeRect(24, 108, 498, 60) image:NamedIcon(@"DVD") title:@"Classic environment" text:t zone:NO];
     [self card:NSMakeRect(24, 176, 498, 60) image:NamedIcon(os9Path ? @"SystemFolderIcon" : @"GenericFolderIcon") title:@"Mac OS 9" text:o zone:NO];
+#ifdef CLASSICUS_INTEL
+    if (os9Path && !use && DiskFree()) {
+        NSPopUpButton *b = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(130, 242, 394, 26) pullsDown:NO]; [b setFont:[NSFont systemFontOfSize:12]];
+        [self label:@"Put Mac OS 9" frame:NSMakeRect(24, 247, 100, 18) size:12 bold:NO color:nil];
+        [b addItemWithTitle:@"In a disk image of its own (recommended)"]; [b addItemWithTitle:[NSString stringWithFormat:@"Directly on the startup disk, \u201c%@\u201d", [[NSFileManager defaultManager] displayNameAtPath:@"/"]]];
+        [b selectItemAtIndex:wantDisk]; [b setTarget:self]; [b setAction:@selector(place:)]; [page addSubview:b];
+    } else wantDisk = NO;
+#endif
     if (!HasPaper()) {
         static BOOL asked; if (!asked) { asked = YES; wantPaper = ![Run(@"/usr/bin/lpstat", [NSArray arrayWithObject:@"-v"]) length]; }     /* suggested on a Mac without a printer */
-        paperBox = [[[NSButton alloc] initWithFrame:NSMakeRect(24, 246, 498, 20)] autorelease]; [paperBox setButtonType:NSSwitchButton]; [paperBox setFont:[NSFont systemFontOfSize:12]];
+        paperBox = [[[NSButton alloc] initWithFrame:NSMakeRect(24, 276, 498, 20)] autorelease]; [paperBox setButtonType:NSSwitchButton]; [paperBox setFont:[NSFont systemFontOfSize:12]];
         [paperBox setTitle:@"Add \u201cClassicus Paper\u201d, a printer that makes PDF files instead of printing"];
         [paperBox setState:wantPaper]; [paperBox setTarget:self]; [paperBox setAction:@selector(paper:)]; [page addSubview:paperBox];
     } else { paperBox = nil; wantPaper = NO; }
-    phase = [self label:@"" frame:NSMakeRect(24, 278, 496, 18) size:12 bold:NO color:nil];
-    bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(24, 300, 498, 20)] autorelease]; [bar setIndeterminate:NO]; [bar setMaxValue:100]; [bar setHidden:YES]; [page addSubview:bar];
+    phase = [self label:@"" frame:NSMakeRect(24, 308, 496, 18) size:12 bold:NO color:nil];
+    bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(24, 330, 498, 20)] autorelease]; [bar setIndeterminate:NO]; [bar setMaxValue:100]; [bar setHidden:YES]; [page addSubview:bar];
 }
 /* Classic must not run while its files are replaced: offer to stop it, as the Classic pane does */
 - (void)stopAnswer:(NSWindow *)w code:(int)c info:(void *)i
@@ -481,9 +477,17 @@ static BOOL HasPaper(void) { return [Run(@"/usr/bin/lpstat", [NSArray arrayWithO
         NSBeginAlertSheet(@"Classic is running.", @"Stop Classic", @"Cancel", nil, window, self, NULL, @selector(stopAnswer:code:info:), NULL, @"Setup has to stop it before it can install. Mac OS 9 applications that are open are asked to quit first and can save their documents.");
         return;
     }
-    NSString *tool = @"/usr/bin/python"; NSArray *a = [NSArray arrayWithObjects:BIN @"asroot.py", BIN @"classicus-setup", @"guided", tigerPath ? tigerPath : @"-", os9Path && ![os9Kind isEqualToString:@"use"] ? [NSString stringWithFormat:@"%@:%@", os9Kind, os9Path] : @"-", wantPaper ? @"paper" : @"-", nil];
-    if (ClassicInstalled() && !tigerPath && !os9Path) { }    /* repairs */
+#ifdef CLASSICUS_INTEL
+    NSArray *a = [NSArray arrayWithObjects:BIN(@"classicus-intel"), @"install", tigerPath ? tigerPath : @"-", os9Path && ![os9Kind isEqualToString:@"use"] ? [NSString stringWithFormat:@"%@:%@", os9Kind, os9Path] : @"-", wantPaper ? @"paper" : @"-", wantDisk ? @"disk" : @"-", nil];
+#endif
+#ifndef CLASSICUS_INTEL
+    NSString *tool = @"/usr/bin/python"; NSArray *a = [NSArray arrayWithObjects:BIN(@"asroot.py"), BIN(@"classicus-setup"), @"guided", tigerPath ? tigerPath : @"-", os9Path && ![os9Kind isEqualToString:@"use"] ? [NSString stringWithFormat:@"%@:%@", os9Kind, os9Path] : @"-", wantPaper ? @"paper" : @"-", nil];
+#endif
     [log release]; log = [[NSMutableString alloc] init]; [partial release]; partial = [[NSMutableString alloc] init]; [failure release]; failure = nil; finished = NO;
+#ifdef CLASSICUS_INTEL
+    {   NSPipe *p = [NSPipe pipe]; NSTask *t = [[NSTask alloc] init]; [t setLaunchPath:@"/bin/sh"]; [t setArguments:a];
+        [t setStandardOutput:p]; [t setStandardInput:[NSFileHandle fileHandleWithNullDevice]]; [t launch]; out = [[p fileHandleForReading] retain]; }
+#else
     if (getenv("CLASSICUS_SETUP_SUDO")) {     /* for testing: administrator without a password dialog */
         NSPipe *p = [NSPipe pipe]; NSTask *t = [[NSTask alloc] init]; [t setLaunchPath:@"/usr/bin/sudo"]; [t setArguments:[[NSArray arrayWithObject:tool] arrayByAddingObjectsFromArray:a]];
         [t setStandardOutput:p]; [t setStandardInput:[NSFileHandle fileHandleWithNullDevice]]; [t launch]; out = [[p fileHandleForReading] retain];
@@ -499,6 +503,7 @@ static BOOL HasPaper(void) { return [Run(@"/usr/bin/lpstat", [NSArray arrayWithO
         if (r || !f) { NSBeginAlertSheet(@"Setup couldn't get permission to install.", @"OK", nil, nil, window, nil, NULL, NULL, NULL, @"Mac OS X couldn\u2019t ask for an administrator\u2019s name and password (error %d). Quit Classicus, open it again from the Applications folder, and try again.", (int)r); return; }
         out = [[NSFileHandle alloc] initWithFileDescriptor:dup(fileno(f)) closeOnDealloc:YES]; fclose(f);
     }
+#endif
     busy = YES; [paperBox setEnabled:NO]; [nextButton setEnabled:NO]; [backButton setEnabled:NO]; [bar setHidden:NO]; [bar setDoubleValue:0]; [phase setStringValue:@"Preparing\u2026"];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(output:) name:NSFileHandleReadCompletionNotification object:out];
     [out readInBackgroundAndNotify];
@@ -523,7 +528,7 @@ static BOOL HasPaper(void) { return [Run(@"/usr/bin/lpstat", [NSArray arrayWithO
         [out readInBackgroundAndNotify]; return;
     }
     [[NSNotificationCenter defaultCenter] removeObserver:self name:NSFileHandleReadCompletionNotification object:out]; [out release]; out = nil; busy = NO;
-    if (finished) {     /* the Finder that was restarted opens its window over ours a moment later */
+    if (finished) {     /* on Leopard, the Finder that was restarted opens its window over ours a moment later */
         if (os9Path && [os9Kind isEqualToString:@"use"]) UseSystemFolder(os9Path);
         [self go:DONE]; [self toFront]; stopTicks = 0; doneAt = CFAbsoluteTimeGetCurrent();
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(behind:) name:NSApplicationDidResignActiveNotification object:nil]; return;
@@ -538,23 +543,33 @@ static BOOL HasPaper(void) { return [Run(@"/usr/bin/lpstat", [NSArray arrayWithO
 }
 - (void)toFront { if (cur == DONE && [window isVisible]) { [NSApp activateIgnoringOtherApps:YES]; [window makeKeyAndOrderFront:nil]; } }
 - (void)failed:(NSWindow *)w code:(int)c info:(void *)i
-{ if (c == NSAlertAlternateReturn) [[NSWorkspace sharedWorkspace] openFile:@"/var/log/classicus_install.log" withApplication:@"Console"]; }
+{ if (c == NSAlertAlternateReturn) [[NSWorkspace sharedWorkspace] openFile:LOGFILE withApplication:@"Console"]; }
 
 - (void)pageDone
 {
-    BOOL nine = MacOS9Installed();
-    [self head:@"Classicus is Ready" text:nine ? @"Double-click a Mac OS 9 application, and Classic starts by itself. The first time, it asks to update files in the System Folder: click Update." : @"Classic is installed. It can start as soon as this Mac has a Mac OS 9 System Folder. Open Classicus again then."];
+    BOOL nine = MacOS9Installed(); NSString *lang = nine ? ClassicLacksLanguage() : nil;
+    if (lang) [self head:@"Classic Can't Start Yet" text:[NSString stringWithFormat:@"Mac OS 9 is in %@, but the Tiger you chose has no %@ files for Classic. Please go back and use a Tiger install disc for PowerPC Macs (or its image): it has them all.", lang, lang]];
+    else [self head:@"Classicus is Ready" text:nine ? 
+        @"Double-click a Mac OS 9 application, and Classic starts by itself. The first time, it asks to update files in the System Folder: click Update."
+        : @"Classic is installed. It can start as soon as this Mac has a Mac OS 9 System Folder. Open Classicus again then."];
+#ifdef CLASSICUS_INTEL
+    [self card:NSMakeRect(24, 108, 498, 66) image:NamedIcon(@"GenericApplicationIcon") title:@"Open Mac OS 9 applications" text:@"From the Finder, the Dock or Spotlight. Each one gets its own icon in the Dock while it runs." zone:NO];
+    [self card:NSMakeRect(24, 182, 498, 66) image:NamedIcon(@"SystemFolderIcon") title:@"The Mac OS 9 disk" text:@"Mac OS 9 and its applications are on a disk image of their own. Put more there, or anywhere else. Settings are in System Preferences > Classic." zone:NO];
+#else
     [self card:NSMakeRect(24, 108, 498, 66) image:NamedIcon(@"GenericApplicationIcon") title:@"Open Mac OS 9 applications" text:@"From the Finder, the Dock or Spotlight. Each one gets its own icon in the Dock while it runs." zone:NO];
     [self card:NSMakeRect(24, 182, 498, 66) image:FileIcon(@"/Applications/System Preferences.app") title:@"System Preferences > Classic" text:@"Start Classic when you log in, show it in the menu bar, use the Mac OS 9 Finder, choose the System Folder, and more." zone:NO];
-    [self card:NSMakeRect(24, 256, 498, 66) image:FileIcon(@"/Applications/Classicus.app") title:@"Classicus" text:@"Open it in Applications to start or stop Classic, or to come back to this Setup." zone:NO];
+#endif
+    [self card:NSMakeRect(24, 256, 498, 66) image:FileIcon(THISAPP) title:@"Classicus" text:@"Open it in Applications to start or stop Classic, or to come back to this Setup." zone:NO];
+    if (lang) { [nextButton setTitle:@"Tiger\u2026"]; [nextButton setAction:@selector(backToTiger:)]; }
     if (!nine) { [nextButton setTitle:@"Mac OS 9\u2026"]; [nextButton setAction:@selector(backTo9:)]; }
 }
 - (void)backTo9:(id)s { [self go:MACOS9]; }
+- (void)backToTiger:(id)s { [tigerPath release]; tigerPath = nil; [self go:TIGER]; }
 - (void)cleanUp { NSEnumerator *e = [images objectEnumerator]; NSString *m; while ((m = [e nextObject])) Run(@"/usr/bin/hdiutil", [NSArray arrayWithObjects:@"detach", m, nil]); [images removeAllObjects]; }
 - (void)finish:(BOOL)start     /* Classicus goes back to being invisible: only a new process can leave the Dock again */
 {
     [[NSNotificationCenter defaultCenter] removeObserver:self]; [self cleanUp]; [window setDelegate:nil]; [window close];
-    if (start) [NSTask launchedTaskWithLaunchPath:@"/bin/sh" arguments:[NSArray arrayWithObjects:@"-c", @"sleep 1; exec /usr/bin/open /Applications/Classicus.app", nil]];
+    if (start) [NSTask launchedTaskWithLaunchPath:@"/bin/sh" arguments:[NSArray arrayWithObjects:@"-c", @"sleep 1; exec /usr/bin/open \"$0\"", THISAPP, nil]];
     [NSApp terminate:nil];
 }
 - (BOOL)windowShouldClose:(id)w

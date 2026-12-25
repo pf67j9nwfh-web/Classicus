@@ -15,7 +15,7 @@ DYLD_INTERPOSE(fe_PBIterateForksSync, PBIterateForksSync)
 static OSErr fe_PBCatalogSearchSync(void *pb) { OSErr e = PBCatalogSearchSync(pb); if (fe_log(e)) fprintf(stderr, "[host] PBCatalogSearchSync(vref %d) = %d\n", *(short *)((char *)pb + 22), e); return e; }
 DYLD_INTERPOSE(fe_PBCatalogSearchSync, PBCatalogSearchSync)
 static OSErr fe_PBReadSync(void *pb)
-{ OSErr e = PBReadSync(pb); cl_allow_finder(*(void **)((char *)pb + 32), *(long *)((char *)pb + 40));
+{ OSErr e = PBReadSync(pb); cl_allow_finder(*(void **)((char *)pb + 32), *(long *)((char *)pb + 40)); if (!e) cl_no_desktop_printers(*(short *)((char *)pb + 24), *(void **)((char *)pb + 32), *(long *)((char *)pb + 40)); if (!e) cl_more_for_finder(*(short *)((char *)pb + 24), *(void **)((char *)pb + 32), *(long *)((char *)pb + 40));
   if (fe_log(e)) { char *b = (char *)pb; HFSUniStr255 nm; FSRef r; char path[300] = "?"; nm.length = 0;
       if (!FSGetForkCBInfo(*(short *)(b + 24), 0, NULL, NULL, NULL, &r, &nm)) FSRefMakePath(&r, (UInt8 *)path, sizeof path);
       fprintf(stderr, "[host] PBReadSync(<%s> ref %d%s '%s', req %ld act %ld pos %x:%ld) = %d\n", cl_curapp(), *(short *)(b + 24), nm.length ? " rsrc" : "", path, *(long *)(b + 36), *(long *)(b + 40), *(unsigned short *)(b + 44), *(long *)(b + 46), e); }

@@ -1,0 +1,160 @@
+#!/bin/sh
+# classicus-intel install <tiger|-> <os9|-> [paper|-] [disk]     for Classicus Setup on an Intel Mac with Mac OS X 10.4 to 10.6
+# classicus-intel connect | remove                 put the Finder hook and the preference pane in place; take everything out
+# classicus-intel paper on|off                     the printer "Classicus Paper", which makes PDF files
+#   <tiger> is a source for classicus-tiger, <os9> is pkg:<package>, arc: or arcf:<archive> or folder:<System Folder to copy>
+#
+# Everything goes to the user's own "Library/Application Support/Classicus"; nothing in Mac OS X is changed and no administrator
+# is needed. Mac OS 9 gets a disk image there, or with "disk" it goes on the startup disk ("/System Folder" and "/Applications (Mac OS 9)",
+# where Tiger had them; an administrator's account may write there without a password). Prints PROGRESS n, SAY text, ERROR text, OS9 <System Folder> and DONE lines.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+B=`cd "\`dirname "$0"\`"; pwd`; S="$HOME/Library/Application Support/Classicus"; IMG="$S/Mac OS 9.sparseimage"
+CS="$S/Classic Startup.app"; T="$CS/Contents/Resources/TruBlueEnvironment"; W=
+O="$HOME/Library/ScriptingAdditions/Classicus.osax"; P="$HOME/Library/PreferencePanes/Classic.prefPane"; L="$HOME/Library/LaunchAgents/net.classicus.hook.plist"
+
+# connect: the Finder hook (a scripting addition), its agent and the Classic preference pane, all in the user's Library
+OSX=`sw_vers -productVersion | cut -d. -f1,2`; H="$S/Classicus Helper.app"        # 10.4 has no LaunchAgents: there the agent is a login item
+tbe_running() { ps -axww -o command | grep -v '/Resources/engine ' | grep -q '[/]Resources/TruBlueEnvironment'; }
+unhook() { [ $OSX = 10.4 ] && { unhook4; return; }; launchctl remove net.classicus.hook 2>/dev/null; i=0; while launchctl list net.classicus.hook >/dev/null 2>&1 && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done; }
+hookpid() { ps -axww -o pid,command | awk -v h="$H/" 'index($0, h) && !/awk/ { print $1 }'; }
+unhook4() { osascript -e 'tell application "System Events" to delete (every login item whose name is "Classicus Helper")' >/dev/null 2>&1; p=`hookpid`; [ -z "$p" ] || kill $p; }
+hook4() {
+  mkdir -p "$H/Contents/MacOS"; cp "$S/classicus-hook" "$H/Contents/MacOS/Classicus Helper"
+  cat > "$H/Contents/Info.plist" <<E
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Classicus Helper</string><key>CFBundleIdentifier</key><string>net.classicus.hook</string>
+<key>CFBundleName</key><string>Classicus Helper</string><key>CFBundlePackageType</key><string>APPL</string><key>LSBackgroundOnly</key><string>1</string></dict></plist>
+E
+  osascript -e "tell application \"System Events\" to make new login item at end of login items with properties {path:\"$H\", hidden:true}" >/dev/null 2>&1
+  open "$H"
+}
+newer() { [ -e "$2" ] && cmp -s "$1" "$2" && return 1; return 0; }
+connect() {
+  [ -d "$S" ] || return 0; mkdir -p "$HOME/Library/ScriptingAdditions" "$HOME/Library/PreferencePanes" "$HOME/Library/LaunchAgents"
+  (cd "$B/../.." && pwd) > "$S/app-path"; c=0
+  # 10.4 and 10.5 want the handler's name alone, and an exception ends the Dock if they find a dictionary
+  if [ $OSX = 10.6 ]; then cat "$B/Classicus.osax/Contents/Info.plist"; else sed 's,<dict><key>Handler</key>.*</dict>$,<string>ClassicusLoad</string>,' "$B/Classicus.osax/Contents/Info.plist"; fi > "$S/osax.plist"
+  if newer "$B/Classicus.osax/Contents/MacOS/Classicus" "$O/Contents/MacOS/Classicus" || newer "$B/Classicus.osax/Contents/MacOS/hook.dylib" "$O/Contents/MacOS/hook.dylib" || newer "$S/osax.plist" "$O/Contents/Info.plist"; then rm -rf "$O"; cp -R "$B/Classicus.osax" "$O"; cp "$S/osax.plist" "$O/Contents/Info.plist"; c=1; fi; rm -f "$S/osax.plist"
+  if newer "$B/Classic.prefPane/Contents/MacOS/Classic" "$P/Contents/MacOS/Classic" || newer "$B/Classic.prefPane/Contents/Info.plist" "$P/Contents/Info.plist"; then rm -rf "$P"; cp -R "$B/Classic.prefPane" "$P"; fi
+  [ -e "$P/Contents/Resources/Classic.icns" ] || { mkdir -p "$P/Contents/Resources"; cp "$CS/Contents/Resources/Classic.icns" "$P/Contents/Resources/"; }
+  if newer "$B/classicus-hook" "$S/classicus-hook"; then cp "$B/classicus-hook" "$S/classicus-hook.new" && mv -f "$S/classicus-hook.new" "$S/classicus-hook"; c=1; fi
+  [ ! -e "$S/classicus-paper" ] || cmp -s "$B/classicus-paper" "$S/classicus-paper" || { cp "$B/classicus-paper" "$S/classicus-paper.new" && chmod 755 "$S/classicus-paper.new" && mv -f "$S/classicus-paper.new" "$S/classicus-paper"; }
+  if [ $OSX = 10.4 ]; then [ -n "`hookpid`" ] || c=1; [ $c = 0 ] || { unhook4; sleep 1; hook4; }; return; fi
+  cat > "$S/agent.tmp" <<E
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>net.classicus.hook</string>
+<key>ProgramArguments</key><array><string>$S/classicus-hook</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>PathState</key><dict><key>$S/classicus-hook</key><true/></dict></dict>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+E
+  cmp -s "$S/agent.tmp" "$L" || { cp "$S/agent.tmp" "$L"; c=1; }
+  rm -f "$S/agent.tmp"
+  launchctl list net.classicus.hook >/dev/null 2>&1 || c=1
+  [ $c = 0 ] || { unhook; launchctl load -S Aqua -F "$L"; }
+}
+# paper: a printer whose jobs go to a port of this Mac, where launchd starts classicus-paper. Adding a printer takes a user who may
+# administer this Mac, but no password.
+A="$HOME/Library/LaunchAgents/net.classicus.paper.plist"
+paper_off() { [ $OSX = 10.4 ] && rm -f "$S/classicus-paper" || launchctl remove net.classicus.paper 2>/dev/null; rm -f "$A"; for q in `lpstat -v 2>/dev/null | sed -n 's,^device for \(.*\): socket://127.0.0.1:29105.*,\1,p'`; do lpadmin -x "$q" </dev/null; done; }
+paper_on() {
+  paper_off; mkdir -p "$HOME/Library/LaunchAgents"; cp "$B/classicus-paper" "$S/classicus-paper" && chmod 755 "$S/classicus-paper" || return 1
+  sed '/^\*cupsFilter/{p;s,application/pdf,application/vnd.cups-postscript,;}' "$B/Classicus Paper.ppd" > "$S/Classicus Paper.ppd"     # PostScript as it is, too
+  [ $OSX = 10.4 ] || cat > "$A" <<E      # on 10.4 Classicus Helper waits for the jobs
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>net.classicus.paper</string>
+<key>ProgramArguments</key><array><string>$S/classicus-paper</string></array>
+<key>Sockets</key><dict><key>Listeners</key><dict><key>SockNodeName</key><string>127.0.0.1</string><key>SockServiceName</key><string>29105</string></dict></dict>
+<key>inetdCompatibility</key><dict><key>Wait</key><false/></dict>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+E
+  { [ $OSX = 10.4 ] || launchctl load -S Aqua -F "$A"; } && lpadmin -p Classicus_Paper -D "Classicus Paper" -L "PDF files in /Users/Shared/Classicus Paper" -E -v "socket://127.0.0.1:29105/?waiteof=false" \
+    -P "$S/Classicus Paper.ppd" -o printer-is-shared=false </dev/null && return 0
+  paper_off; return 1
+}
+trash() { [ -e "$1" ] || return 0; n=`basename "$1"`; [ -e "$HOME/.Trash/$n" ] && n="$n `date +%H.%M.%S`"; mv "$1" "$HOME/.Trash/$n"; }
+if [ "$1" = connect ]; then connect; exit 0; fi
+if [ "$1" = paper ]; then case $2 in on) paper_on ;; off) paper_off ;; *) exit 2 ;; esac; exit; fi
+if [ "$1" = remove ]; then
+  paper_off; unhook; rm -f "$L" /tmp/classicus-`id -u`.*
+  V=`hdiutil info | awk -v s="$S/" '/^image-path/{on=index($0,s)>0} on && /\/Volumes\//{sub(/.*\t\/Volumes/,"/Volumes");print}'`
+  if [ -n "$V" ]; then hdiutil detach "$V" >/dev/null 2>&1 || { sleep 3; hdiutil detach "$V" >/dev/null 2>&1; } || { launchctl load -S Aqua -F "$L" 2>/dev/null; exit 1; }; fi
+  trash "$O"; trash "$P"; trash "$S"; exit 0
+fi
+[ "$1" = install ] && [ $# -ge 3 ] || { echo "usage: classicus-intel install <tiger|-> <os9|->" >&2; exit 2; }
+X=; fail() { echo "ERROR $*"; [ -n "$W" ] && rm -rf "$W"; [ -n "$X" ] && rm -rf "$X"; exit 1; }
+mkdir -p "$S" "$HOME/Library/Logs" || fail "Couldn't make the folder $S."
+W=`mktemp -d "$S/setup.XXXXXX"` || fail "There is no room for temporary files."
+exec 3>&1; main() {
+date; echo "$*"
+[ "`uname -p`" = i386 ] || fail "This version of Classicus is for Intel Macs."
+[ "`sysctl -n hw.optional.x86_64 2>/dev/null`" = 1 ] || fail "Classicus needs a 64-bit Intel processor: Core 2 Duo, Xeon or newer. The first Intel Macs, with a Core Duo or Core Solo, are 32-bit."
+case "`sw_vers -productVersion`" in 10.[456]|10.[456].*) ;; *) fail "This version of Classicus is for Mac OS X 10.4 to 10.6." ;; esac
+[ -e /usr/libexec/oah/translate ] || fail "Rosetta isn't installed. It is in the Optional Installs of the Snow Leopard disc, or open any PowerPC application, which offers to install it."
+tbe_running && fail "Classic is running. Stop it first, then try again."
+P0=0
+if [ "$2" != - ]; then
+  m=85; [ "$3" != - ] && m=45
+  { sh "$B/classicus-tiger" get "$2" "$W/Apple.cpgz"; echo "EXIT $?"; } | { r=1; while read l; do
+    case $l in PROGRESS*) n=${l#PROGRESS }; echo "PROGRESS $((n * m / 100))" ;; EXIT*) r=${l#EXIT } ;; *) echo "$l" ;; esac; done; exit $r; } || { rm -rf "$W"; exit 1; }
+  mkdir "$W/a"; ditto -x -z --rsrc "$W/Apple.cpgz" "$W/a" || fail "The Classic files can't be read."
+  rm -rf "$CS"; ditto --rsrc "$W/a/Classic Startup.app" "$CS" && mv "$T" "$T.orig" || fail "Couldn't copy Classic Startup.app."
+  P0=$m
+fi
+[ -e "$T.orig" ] || fail "Classic isn't installed yet. Choose a Tiger disc first."
+python "$B/tbepatch.py" "$T.orig" "$T" || fail "TruBlueEnvironment couldn't be patched."
+
+if [ "$3" != - ]; then
+  k=${3%%:*}; s=${3#*:}
+  if [ $k = arc ] || [ $k = arcf ]; then
+    echo "SAY Unpacking Mac OS 9"; mkdir "$W/arc"
+    case "$s" in *.[zZ][iI][pP]) ditto -x -k --rsrc "$s" "$W/arc" ;; *) (cd "$W/arc" && tar xf "$s") ;; esac || fail "The archive with Mac OS 9 can't be unpacked."
+    f=`python "$B/classicus-os9" find "$W/arc"`; k=${f%%:*}; s=${f#*:}
+  fi
+  case $k in pkg|folder) ;; *) fail "There is no Mac OS 9 to install in this." ;; esac
+  if [ "$5" = disk ]; then
+    [ -w / ] || fail "Your account may not put anything on the startup disk. Choose a disk image for Mac OS 9 instead."
+    for i in "/System Folder" "/Applications (Mac OS 9)"; do [ -e "$i" ] && fail "The startup disk already has \"`basename \"$i\"`\"."; done
+    V=`mktemp -d "/Classicus Setup.XXXXXX"` || fail "There is no room on the startup disk."; X="$V"
+  else
+  [ -e "$IMG" ] && { i=2; while [ -e "$S/Mac OS 9 $i.sparseimage" ]; do i=$((i + 1)); done; IMG="$S/Mac OS 9 $i.sparseimage"; }
+  echo "SAY Making a disk image for Mac OS 9"
+  hdiutil create -quiet -type SPARSE -size 4g -fs HFS+ -volname "Mac OS 9" "$IMG" || fail "Couldn't make the disk image for Mac OS 9."
+  V=`hdiutil attach -noverify "$IMG" | sed -n 's,.*\(/Volumes/.*\),\1,p' | tail -1`; [ -d "$V" ] || fail "The disk image for Mac OS 9 doesn't open."
+  fi
+  P0=$((P0 + 3)); echo "PROGRESS $P0"; echo "SAY Installing Mac OS 9"
+  if [ $k = folder ]; then
+    ditto --rsrc "$s" "$V/System Folder" || fail "The System Folder couldn't be copied."
+    a="`dirname "$s"`/Applications (Mac OS 9)"; [ -d "$a" ] && ditto --rsrc "$a" "$V/Applications (Mac OS 9)"
+  else
+    # the packages in it that have a System Folder or Mac OS 9 applications; the first System Folder counts
+    if [ -d "$s" ]; then find "$s" -name "Archive.pax.gz" > "$W/list"; [ -s "$W/list" ] || find "$s" -name "*.pax.gz" > "$W/list"
+    else mkdir "$W/flat"; { if [ -x /usr/bin/xar ]; then (cd "$W/flat" && xar -xf "$s"); else python "$B/classicus-os9" payloads "$s" "$W/flat"; fi; } || fail "The Mac OS 9 package can't be read."; find "$W/flat" -name Payload > "$W/list"; fi
+    n=`grep -c . "$W/list"`; [ "$n" -gt 0 ] || fail "There is nothing to install in the Mac OS 9 package."
+    i=0; while read a; do
+      f=$((P0 + (90 - P0) * i / n)); i=$((i + 1)); t=$((P0 + (90 - P0) * i / n))
+      "$B/gzfeed" $f $t "$a" 2>&3 | (cd "$V" && pax -r -p a >/dev/null 2>&1)
+    done < "$W/list"
+  fi
+  chmod -R u+rwX "$V" 2>/dev/null
+  f=`ls -tcd "$V"/*/"Mac OS ROM" "$V/System Folder/System" 2>/dev/null | head -1`
+  [ -n "$f" ] || { [ "$5" = disk ] || { hdiutil detach "$V" >/dev/null; rm -f "$IMG"; }; fail "The package didn't install a System Folder."; }
+  f=`dirname "$f"`
+  if [ "$5" = disk ]; then      # its folders to the startup disk; nothing that is there is replaced
+    n=`basename "$f"`; [ ! -e "/$n" ] || fail "The startup disk already has \"$n\"."
+    for i in "$V"/*; do [ -d "$i" ] || continue; t=`basename "$i"`; case $t in Desktop*|Trash|Library|TheVolumeSettingsFolder|"Temporary Items") continue ;; esac; [ -e "/$t" ] || mv "$i" "/$t" || fail "\"$t\" couldn't be put on the startup disk."; done
+    f="/$n"; rm -rf "$X"; X=
+  fi
+  echo "OS9 $f"
+fi
+connect; [ "$4" = paper ] && { paper_on || echo "the printer Classicus Paper couldn't be added"; }
+rm -rf "$W"; echo "PROGRESS 100"; echo DONE
+}
+main "$@" 2>&1 | tee "$HOME/Library/Logs/Classicus Setup.log"

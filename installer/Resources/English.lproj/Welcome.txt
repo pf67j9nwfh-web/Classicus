@@ -1,3 +1,5 @@
 Classicus brings the Classic environment of Mac OS X 10.4 Tiger to Mac OS X 10.5 Leopard, so Mac OS 9 applications run next to your Mac OS X applications again.
 
-It needs a PowerPC Mac with Mac OS X 10.5. After the installation Classicus Setup opens. It takes Apple's Classic files from a Mac OS X 10.4 Tiger disc, disc image or disk, and installs Mac OS 9 if this Mac doesn't have it. The Read Me on the next page says what you can use.
+On Mac OS X 10.4, which has Classic, it adds the Mac OS 9 Finder, more choices of colors and a printer that makes PDF files.
+
+It needs a PowerPC Mac with Mac OS X 10.4 or 10.5. On 10.5 Classicus Setup opens after the installation. It takes Apple's Classic files from a Mac OS X 10.4 Tiger disc, disc image or disk, and installs Mac OS 9 if this Mac doesn't have it. The Read Me on the next page says what you can use.

@@ -1,5 +1,18 @@
 CLASSICUS @VERSION@
-The Classic environment on Mac OS X 10.5 Leopard (PowerPC)
+The Classic environment on Mac OS X 10.5 Leopard (PowerPC), and more for Classic on 10.4 Tiger (PowerPC)
+
+
+ON MAC OS X 10.4 TIGER
+
+Tiger has Classic. Classicus adds to it, in System Preferences > Classic > Advanced:
+- "Use the Mac OS 9 Finder": the Finder of your System Folder, with its windows and menus. Choose it in Mac OS 9's application menu and a window opens.
+- "Colors in Mac OS 9": millions, thousands, 256, 16, 4 or black and white, for old programs that want few colors. Mac OS X keeps its own. A program that switches by itself no longer changes the colors of the whole screen, either.
+- "Printer that makes PDF files": a printer called Classicus Paper, for Mac OS 9 and Mac OS X. It needs an administrator's password. Restart Classic afterwards.
+- Menus flicker less, and a full-screen game that is forced to quit gives the screen back.
+The installer changes TruBlueEnvironment (in Classic Startup.app) and the Classic pane, keeps the originals beside them, and adds /Library/Classicus. "Uninstall Classicus" puts the originals back.
+If the picture of Classic's windows is ever wrong, this command in Terminal gives the drawing back to Tiger; colors are then as they were, and the Mac OS 9 Finder stays:
+defaults -currentHost write com.apple.Classic ClassicusColors -bool NO
+The rest of this text is about Mac OS X 10.5.
 
 
 WHAT YOU NEED

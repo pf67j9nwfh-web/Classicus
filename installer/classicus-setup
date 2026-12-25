@@ -6,6 +6,7 @@
 #                                             pkg:<package>, arc: or arcf:<zip or tar archive> or folder:<System Folder to copy>
 #
 # Puts the Classic environment of Mac OS X 10.4 onto this Mac OS X 10.5 PowerPC system, or takes it off again.
+# On Mac OS X 10.4, which has Classic, "install" only adds to it: TruBlueEnvironment and the Classic pane load Classicus's libraries.
 # Run as root. The Classicus package's postflight runs "install"; "Uninstall Classicus" runs "uninstall".
 #
 # Apple's own files are not part of Classicus. They come from /Library/Classicus/Apple.cpgz, an archive that Classicus Setup
@@ -42,7 +43,8 @@ say()  { echo "classicus-setup: $*"; }
 die()  { echo "classicus-setup: ERROR: $*" >&2; exit 1; }
 patch_macho() { /usr/bin/python $L/bin/machopatch.py "$@"; }
 uses() { grep -q "$2" "$1" 2>/dev/null; }     # does binary $1 load the library named $2?
-classic_running() { ps -axo comm= | grep -q '[T]ruBlueEnvironment$'; }
+classic_running() { ps axww -o command | grep -q '[R]esources/TruBlueEnvironment'; }
+tiger() { case "`sw_vers -productVersion`" in 10.4|10.4.*) return 0 ;; esac; return 1; }
 need_root() { [ "`id -u`" = 0 ] || die "run this as root (sudo)"; }
 # put $1 (new contents) in place of $2 with owner root:wheel and mode $3; the running copy keeps its old file
 place() { cp "$1" "$2.classicus-new" && chown root:wheel "$2.classicus-new" && chmod $3 "$2.classicus-new" && mv -f "$2.classicus-new" "$2"; }
@@ -59,9 +61,13 @@ PAPER_BE=/usr/libexec/cups/backend/classicus-paper
 PAPER_PPD="/Library/Printers/PPDs/Contents/Resources/Classicus Paper.ppd"
 paper_on() {
   place $L/share/Paper/classicus-paper $PAPER_BE 700 && mkdir -p "`dirname "$PAPER_PPD"`" && place "$L/share/Paper/Classicus Paper.ppd" "$PAPER_PPD" 644 || return 1
-  lpadmin -p Classicus_Paper -D "Classicus Paper" -L "PDF files in /Users/Shared/Classicus Paper" -E -v classicus-paper:/tray -P "$PAPER_PPD" -o printer-is-shared=false || return 1
+  tiger && { killall -HUP cupsd 2>/dev/null; sleep 2; }     # 10.4's CUPS looks for backends only when it starts
+  i=0; until lpadmin -p Classicus_Paper -D "Classicus Paper" -L "PDF files in /Users/Shared/Classicus Paper" -E -v classicus-paper:/tray -P "$PAPER_PPD" -o printer-is-shared=false 2>/dev/null; do
+    i=$((i + 1)); [ $i -lt 8 ] || { lpadmin -x Classicus_Paper 2>/dev/null; rm -f $PAPER_BE "$PAPER_PPD"; return 1; }; sleep 1
+  done
   say "added the printer Classicus Paper"
 }
+paper_renew() { [ -e $PAPER_BE ] && place $L/share/Paper/classicus-paper $PAPER_BE 700; return 0; }     # an update may bring a new one
 paper_off() {
   lpstat -v 2>/dev/null | sed -n 's/^device for \(.*\): classicus-paper:.*/\1/p' | while read q; do lpadmin -x "$q" && say "removed the printer $q"; done
   rm -f $PAPER_BE "$PAPER_PPD"; return 0
@@ -131,12 +137,45 @@ guided_steps() {
   [ "$3" = paper ] && { paper_on || say "the printer Classicus Paper couldn't be added"; }
   echo "PROGRESS 100"; echo DONE
 }
-do_app() { need_root; killall Classicus ClassicDockProxy 2>/dev/null; sleep 1; install_app; chown -R root:wheel $L; chmod -R go-w $L; }
+do_app() { need_root; tiger && die "this Mac has no Classic: install it from the Tiger disc"; killall Classicus ClassicDockProxy 2>/dev/null; sleep 1; install_app; chown -R root:wheel $L; chmod -R go-w $L; }
 
+# 10.4: the parts that aren't for it go away again (the package is the same for 10.5)
+install_tiger() {
+  [ "`uname -p`" = powerpc ] || die "this needs a PowerPC Mac"
+  classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
+  o="$TBE.orig"; [ -e "$o" ] || o="$TBE"
+  [ -e "$o" ] || die "this Mac has no Classic: install it from the Tiger disc"
+  [ "`md5 -q "$o"`" = $TBE_MD5 ] || die "this Mac's Classic isn't the one of Mac OS X 10.4 that Classicus knows"
+  W=`mktemp -d /tmp/classicus.XXXXXX` || die "no temporary directory"
+  trap 'rm -rf "$W"' 0
+  [ -e "$TBE.orig" ] || cp -p "$TBE" "$TBE.orig" || die "couldn't keep the original TruBlueEnvironment"
+  b="$PANE/Contents/MacOS/Classic"
+  if [ -e "$b" ]; then
+    uses "$b" libclassicus_ui || cp -p "$b" "$b.classicus-orig" || die "couldn't keep the original Classic pane"
+    patch_macho "$b.classicus-orig" "$W/ui" --weak --add-dylib $L/libclassicus_ui.dylib && place "$W/ui" "$b" 755 || say "WARNING: couldn't patch the Classic pane"
+  fi
+  [ -e $L/shim.conf ] || cp $L/share/shim.conf $L/shim.conf
+  rm -rf $L/share/ClassicStartupStub $L/share/Classicus.app.cpgz $L/share/InputManager "$L/Export Kits" $L/libclassicus_ls.dylib $L/bin/gzfeed $L/bin/classicus-tiger $L/bin/classicus-os9 $L/bin/forget_classic.py
+  chown -R root:wheel $L; chmod -R go-w $L
+  patch_macho "$TBE.orig" "$W/tbe" --add-dylib $L/libclassicus_tbeshim.dylib && place "$W/tbe" "$TBE" 4755 || die "couldn't patch TruBlueEnvironment"
+  forget_pane_cache; rm -f /tmp/classicus_tbe.log
+  paper_renew; say "installed"
+}
+uninstall_tiger() {
+  classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
+  if [ -e "$TBE.orig" ]; then mv -f "$TBE.orig" "$TBE" && say "restored TruBlueEnvironment" || die "couldn't restore TruBlueEnvironment"; fi
+  b="$PANE/Contents/MacOS/Classic"; [ -e "$b.classicus-orig" ] && mv -f "$b.classicus-orig" "$b" && say "restored the Classic pane"
+  paper_off
+  # UseRealFinder alone would only give system error 41
+  u=`stat -f %Su /dev/console`; [ "$u" != root ] && su "$u" -c "/usr/bin/defaults -currentHost delete com.apple.Classic UseRealFinder" 2>/dev/null
+  forget_pane_cache; rm -f /tmp/classicus_tbe.log; rm -rf /Library/Receipts/Classicus.pkg $L
+  echo "classicus-setup: removed. Classic is as Apple made it again."
+}
 do_install() {
   need_root
+  if tiger; then install_tiger; return; fi
   [ "`uname -p`" = powerpc ] || die "Classic needs a PowerPC Mac"
-  case "`sw_vers -productVersion`" in 10.5|10.5.*) ;; *) die "this is for Mac OS X 10.5" ;; esac
+  case "`sw_vers -productVersion`" in 10.5|10.5.*) ;; *) die "this is for Mac OS X 10.4 and 10.5" ;; esac
   classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
   W=`mktemp -d /tmp/classicus.XXXXXX` || die "no temporary directory"
   trap 'rm -rf "$W"' 0
@@ -205,12 +244,13 @@ do_install() {
   chown -R root:wheel $L; chmod -R go-w $L
   rm -f /tmp/classicus_tbe.log /tmp/classicus_ls.log /tmp/classicus_ui.log
   ls /*/"Mac OS ROM" /Volumes/*/*/"Mac OS ROM" 2>/dev/null | grep -q . || say "NOTE: there is no Mac OS 9 System Folder yet; Classic needs one to start (see Read Me)"
-  restart_ui
+  paper_renew; restart_ui
   say "installed"
 }
 
 do_uninstall() {
   need_root
+  if tiger; then uninstall_tiger; return; fi
   classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
   killall Classicus ClassicDockProxy 2>/dev/null
   pre() { [ -f $PRE ] && grep -q -x -F "$1" $PRE; }
@@ -241,6 +281,11 @@ do_uninstall() {
 }
 
 do_status() {
+  if tiger; then
+    uses "$TBE" libclassicus_tbeshim && echo "patched  $TBE" || echo "NOT patched  $TBE"
+    uses "$PANE/Contents/MacOS/Classic" libclassicus_ui && echo "patched  $PANE" || echo "NOT patched  $PANE"
+    return
+  fi
   for f in $L/libclassicus_tbeshim.dylib $L/libclassicus_ls.dylib $L/libclassicus_ui.dylib $APP $IM "$TBE" "$PANE" "$MENU" $KEXT "/System Folder/System"; do
     if [ -e "$f" ]; then echo "present  $f"; else echo "MISSING  $f"; fi
   done

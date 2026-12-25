@@ -3,12 +3,14 @@
 /* Classicus TBE shim: makes TruBlueEnvironment (Classic) start on Mac OS X 10.5.
    Loaded through an LC_LOAD_DYLIB command that installer/machopatch.py adds to TruBlueEnvironment. */
 #include <Carbon/Carbon.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <mach/mach_time.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/time.h>
@@ -16,6 +18,7 @@
 
 /* ---- settings: environment (only when run by root), then /Library/Classicus/shim.conf (KEY=VALUE lines) ---- */
 #include <dlfcn.h>
+#include <dirent.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
 /* TruBlueEnvironment is setuid root, so files whose name a user can choose or predict (the log, the control files in
@@ -26,11 +29,14 @@
 static void cl_as_user(void) { if (getuid()) syscall(SYS_settid, getuid(), getgid()); }
 static void cl_as_root(void) { if (getuid()) syscall(SYS_settid, (uid_t)-101, (gid_t)-101); }   /* KAUTH_UID_NONE */
 static char cfg_buf[4096];
+static double cl_now(void) { struct timeval t; gettimeofday(&t, 0); return t.tv_sec + t.tv_usec / 1e6; }
+static volatile double cl_mode_time;        /* when a display last changed its mode: Mac OS 9 takes seconds to come to terms with it */
+static volatile double cl_child_start;      /* when the last Mac OS 9 application registered */
 static const char *cfg_get(const char *k)
 {
     static int loaded; const char *v = getuid() ? 0 : getenv(k); /* not from a user's environment: setuid */ char *p; size_t kl = strlen(k);
     if (v) return v;
-    if (!loaded) { FILE *f = fopen("/Library/Classicus/shim.conf", "r"); loaded = 1;
+    if (!loaded) { FILE *f = fopen(getenv("CLASSICUS_CONF") && getuid() == geteuid() ? getenv("CLASSICUS_CONF") : "/Library/Classicus/shim.conf", "r"); loaded = 1;
         if (f) { size_t n = fread(cfg_buf, 1, sizeof cfg_buf - 1, f); cfg_buf[n] = 0; fclose(f); } }
     for (p = cfg_buf; *p; ) {
         char *e = strchr(p, '\n'); if (e) *e = 0;
@@ -51,7 +57,21 @@ static const char *cfg_get(const char *k)
 struct cl_rebind { const char *name; void *repl; };
 #define DYLD_INTERPOSE(_repl, _orig) \
     __attribute__((used)) static struct cl_rebind _rb_##_orig __attribute__((section("__DATA,__cl_rebind"))) = { "_" #_orig, (void *)&_repl };
+/* PowerPC Macs with 10.4 have Classic already, and Classicus only adds to it: the Mac OS 9 Finder, more numbers of colours, and what goes with them.
+   Everything else there stays Apple's: just these calls are hooked. */
+static int cl_tiger(void);
+static int cl_own_gfx(void);     /* Classicus draws Classic's windows itself (always, but on such a Mac it can be turned off) */
+#define CL_TIGER_HOOKS "_CPLAddPrinterToClassic _CFPreferencesCopyValue _CFPreferencesCopyAppValue _PBReadSync _CPSRegisterChild _CPSUnregisterChild _CPSSignalAppReady _CPSSetFrontProcess " \
+    "_CPSDequeueServiceReq _CPSCompleteServiceReq _CPSPBGetProcessInfo _CPSMarkChildWindow _aeCheckinApp _AESendMessage _AESendWithMach _CGSGetNextEventRecordFromMessage " \
+    "_AudioDeviceStart _AudioDeviceStop _abort _CFBundleCopyResourceURLForLocalization _CFStringCreateWithCString _vm_deallocate _vm_allocate _vm_protect "
+#define CL_TIGER_GFX "_CGDisplaySwitchToMode _CGDisplayCapture _CGDisplayRelease _CGLSetFullScreen _CGLClearDrawable _CGLDestroyContext _CGLSetSurface _CGSSetClassicBufferingMode " \
+    "_CGSSetClassicWindowFlushMode _CGSRegisterNotifyProc _CGSGetNumberOfDisplayModes _CGSNewRegionWithRect _CGSGetDisplayModeDescriptionOfLength _CGSGetCurrentDisplayMode " \
+    "_CGSConfigureDisplayMode _CGSConfigureDisplayOrigin _CGSCompleteDisplayConfiguration _CGSCancelDisplayConfiguration _CGSGetDisplayPixelEncoding _CGDisplayBitsPerPixel " \
+    "_CGDisplayCanSetPalette _CGPaletteCreateWithDisplay _CGSSetDisplayPalette _CGSFlushClassicShape _CGSDisplayCanHWFill _CGSDisplayCanHWCopy _CGSSetWindowTags _CGBlt_copyBytes " \
+    "_CGSGetDisplayBaseAddress _CGSGetDisplayRowBytes _CGSGetDisplayDepth _CGSNewWindow _CGSSetWindowShape _CGSLockWindowVisibleRegion _CGSUnlockWindowVisibleRegion " \
+    "_CGSWindowVisibleRegionSeed _CGSGetWindowDirtyRegion _CGSClearWindowDirtyRegion _CGSOrderWindow _CGSSetWindowLevel "
 /* only: 0 = all hooks, else just these imports (each name followed by a space) */
+static int cl_rosetta(void);
 static void classicus_rebind_image(const struct mach_header *mh, intptr_t slide, const char *only)
 {
     const struct load_command *lc = (const struct load_command *)(mh + 1);
@@ -91,6 +111,7 @@ static void classicus_rebind_image(const struct mach_header *mh, intptr_t slide,
                     uint32_t si = ind[sec->reserved1 + k]; const char *nm; unsigned long r;
                     if (si & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
                     nm = strs + syms[si].n_un.n_strx;
+                    if (!strcmp(nm, "_CPLAddPrinterToClassic") && cl_rosetta()) continue;     /* rhost.c has it there */
                     if (only) { char w[80]; snprintf(w, sizeof w, "%s ", nm); if (!strstr(only, w)) continue; }
                     for (r = 0; r < nrb; r++) if (!strcmp(nm, rb[r].name)) { ptrs[k] = rb[r].repl; done++; }
                 }
@@ -102,7 +123,14 @@ static void classicus_rebind_image(const struct mach_header *mh, intptr_t slide,
 static void classicus_rebind(void)
 {
     uint32_t i;
-    classicus_rebind_image(_dyld_get_image_header(0), _dyld_get_image_vmaddr_slide(0), 0);
+    for (i = 0; i < _dyld_image_count() && _dyld_get_image_header(i)->filetype != MH_EXECUTE; i++) ;      /* on 10.4 inserted libraries come before the program */
+    if (i == _dyld_image_count()) i = 0;
+    if (cl_tiger()) {
+        classicus_rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), CL_TIGER_HOOKS);
+        if (cl_own_gfx()) classicus_rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), CL_TIGER_GFX);
+        return;
+    }
+    classicus_rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), 0);
     /* PrintCore (CPLAddPrinterToClassic, CPLSetDefaultPrinterInClassic) looks for LaserWriter 8 and its preferences with
        FindFolder(kClassicDomain), which 10.5 no longer knows, so no Mac OS X printer reached Mac OS 9 */
     for (i = 0; i < _dyld_image_count(); i++) if (strstr(_dyld_get_image_name(i), "/PrintCore.framework/"))
@@ -118,6 +146,16 @@ static OSStatus my_CPSSetNotifications(UInt32 mask)
     return noErr;
 }
 DYLD_INTERPOSE(my_CPSSetNotifications, CPSSetNotifications)
+static int cl_rosetta(void);
+/* 10.4 on an Intel Mac refuses this; nothing that Classic needs depends on it */
+extern OSStatus CPSRegisterWithServer(long kind);
+static OSStatus cl_CPSRegisterWithServer(long kind)
+{
+    OSStatus e = CPSRegisterWithServer(kind);
+    if (e || cl_rosetta()) fprintf(stderr, "[classicus] CPSRegisterWithServer(%ld) = %ld\n", kind, (long)e);
+    return cl_rosetta() ? noErr : e;
+}
+DYLD_INTERPOSE(cl_CPSRegisterWithServer, CPSRegisterWithServer)
 
 
 /* ---- Host PSN translation ----
@@ -130,11 +168,16 @@ DYLD_INTERPOSE(my_CPSSetNotifications, CPSSetNotifications)
    past what Mac OS 9 can take and Classic hung at the end of its startup.) Our Mac OS 9 children have generation 0 and slots
    0x20-0x7f; host processes slots 1-0x1f, then 0x80-0xbf. */
 #define CL_HSLOTS 0xc0
+static int cl_host_104(void) { static int v = -1; if (v < 0) { SInt32 g = 0; Gestalt(gestaltSystemVersion, &g); v = g < 0x1050 && cl_rosetta(); } return v; }
 static struct { UInt32 host, mac; unsigned long used; } cl_hslot[CL_HSLOTS]; static pthread_mutex_t cl_hsm = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 cl_h2m(UInt32 low)
 {
     static unsigned long tick; static UInt32 gen; UInt32 n = low >> 12, r; int i, pass, best = -1;
-    if (!n || (low & 0xfff) != (n & 0xfff)) return low;
+    if (!n) return low;
+    if ((low & 0x1ffff) == 1) {     /* ours. (10.6: 0x4245241, (n << 12) + n - a little) But 10.4 numbers its own that way too: on an Intel Mac those need a translation */
+        if (!cl_host_104()) return low;
+        for (i = 1; i < CL_HSLOTS; i++) if (cl_hslot[i].mac == low) return low;
+    }
     pthread_mutex_lock(&cl_hsm); tick++;
     for (i = 1; i < CL_HSLOTS; i++) if (cl_hslot[i].host == low) { cl_hslot[i].used = tick; r = cl_hslot[i].mac; pthread_mutex_unlock(&cl_hsm); return r; }
     for (pass = 0; pass < 3 && best < 0; pass++)   /* a free slot; else the least recently used one of a process that is gone; else of any */
@@ -146,8 +189,8 @@ static UInt32 cl_h2m(UInt32 low)
             if (pass == 1 && GetProcessPID(&p, &pid) == noErr && pid > 0) continue;
             if (best < 0 || cl_hslot[i].used < cl_hslot[best].used) best = i;
         }
-    if (++gen > 0x3f) gen = 1;
-    cl_hslot[best].host = low; cl_hslot[best].used = tick; r = cl_hslot[best].mac = (gen << 25) | ((UInt32)best << 17) | 1;
+    if (++gen > 0x3f) gen = 1;     /* 10.4's own numbers look the same: ours are from 0x80000001 on there, or Mac OS 9 goes in circles through the list of programs when one is equal */
+    cl_hslot[best].host = low; cl_hslot[best].used = tick; r = cl_hslot[best].mac = (cl_host_104() ? 0x80000000 : 0) | (gen << 25) | ((UInt32)best << 17) | 1;
     pthread_mutex_unlock(&cl_hsm); return r;
 }
 static UInt32 cl_m2h(UInt32 low)
@@ -161,7 +204,11 @@ static UInt32 cl_m2h(UInt32 low)
 static void cl_psn_out(long a) { ProcessSerialNumber *p = (ProcessSerialNumber *)a; if ((unsigned long)a > 0x1000 && !p->highLongOfPSN) p->lowLongOfPSN = cl_h2m(p->lowLongOfPSN); }
 extern long CPSGetCurrentProcess(long,long,long,long,long,long,long,long);
 static long cl_CPSGetCurrentProcess(long a,long b,long c,long d,long e,long f,long g,long h)
-{ long r = CPSGetCurrentProcess(a,b,c,d,e,f,g,h); if (r == 0) cl_psn_out(a); return r; }
+{
+    long r = CPSGetCurrentProcess(a,b,c,d,e,f,g,h);
+    if (r) { static int n; if (n++ < 3) fprintf(stderr, "[classicus] CPSGetCurrentProcess = %ld\n", r); if (a && cl_rosetta()) r = GetCurrentProcess((ProcessSerialNumber *)a); }
+    if (r == 0) cl_psn_out(a); return r;
+}
 DYLD_INTERPOSE(cl_CPSGetCurrentProcess, CPSGetCurrentProcess)
 
 /* Leopard stubs CPSRegisterChild (returns kCGErrorNotImplemented = 1006). TBE registers the
@@ -172,16 +219,18 @@ extern OSStatus CPSRegisterChild(ProcessSerialNumber *outPSN, const ProcessSeria
     UInt32 a3, UInt32 flags, const char *name, UInt32 nameLen, OSType type, OSType creator,
     ProcessSerialNumber *outPSN2, UInt32 *out1, UInt32 *out2, UInt32 *out3);
 
-static UInt32 cl_add_kid(OSType type, OSType creator, const char *path, UInt32 plen);
+static UInt32 cl_add_kid(OSType type, OSType creator, const char *path, UInt32 plen); static UInt32 cl_native_low;     /* 10.4 on a PowerPC Mac: the number its window server gave */
+static int cl_take_doc(OSType creator, UInt32 *type, UInt32 *buf, UInt32 *size);
 static OSStatus my_CPSRegisterChild(ProcessSerialNumber *outPSN, const ProcessSerialNumber *parent,
     UInt32 a3, UInt32 flags, const char *name, UInt32 nameLen, OSType type, OSType creator,
     ProcessSerialNumber *outPSN2, UInt32 *out1, UInt32 *out2, UInt32 *out3)
 {
-    OSStatus e = CPSRegisterChild(outPSN, parent, a3, flags, name, nameLen, type, creator, outPSN2, out1, out2, out3);
+    OSStatus e = cl_rosetta() ? 1006 : CPSRegisterChild(outPSN, parent, a3, flags, name, nameLen, type, creator, outPSN2, out1, out2, out3);
     ProcessSerialNumber me = {0, 0};
     if (e != 1006 /* kCGErrorNotImplemented: only 10.5+ */) {
-        fprintf(stderr, "[classicus] CPSRegisterChild(name=\"%.*s\" type='%.4s' creator='%.4s') = %ld (native)\n",
-            (int)(name ? nameLen : 0), name ? name : "", (char *)&type, (char *)&creator, (long)e);
+        fprintf(stderr, "[classicus] CPSRegisterChild(name=\"%.*s\" type='%.4s' creator='%.4s') = %ld (native), %lx\n",
+            (int)(name ? nameLen : 0), name ? name : "", (char *)&type, (char *)&creator, (long)e, outPSN ? (unsigned long)outPSN->lowLongOfPSN : 0);
+        if (!e && outPSN && !(type == 'APPL' && creator == 'bbox')) { cl_native_low = outPSN->lowLongOfPSN; cl_add_kid(type, creator, name, name ? nameLen : 0); cl_native_low = 0; }
         return e;
     }
     GetCurrentProcess(&me); cl_psn_out((long)&me);
@@ -191,12 +240,13 @@ static OSStatus my_CPSRegisterChild(ProcessSerialNumber *outPSN, const ProcessSe
        gets its own fake PSN so the Mac OS 9 Process Manager can tell them apart. */
     if (!(type == 'APPL' && creator == 'bbox')) { /* Tiger-style low word (index << 16 | 1): TBE's BALSetProcessID indexes its process table with bits 16..31. */
       me.highLongOfPSN = 0; me.lowLongOfPSN = cl_add_kid(type, creator, name, name ? nameLen : 0); }
-    fprintf(stderr, "[classicus]   -> child PSN %lu.0x%lx\n", (unsigned long)me.highLongOfPSN, (unsigned long)me.lowLongOfPSN);
+    cl_child_start = cl_now(); fprintf(stderr, "[classicus]   -> child PSN %lu.0x%lx\n", (unsigned long)me.highLongOfPSN, (unsigned long)me.lowLongOfPSN);
     if (outPSN) *outPSN = me;
     if (outPSN2 && outPSN2 != outPSN) *outPSN2 = me;
     if (out1) *out1 = 0;
     if (out2) *out2 = 0;
     if (out3) *out3 = 0;
+    if (out1 && out2 && out3 && cl_take_doc(creator, out1, out2, out3)) fprintf(stderr, "[classicus]   with a document to open\n");
     return noErr;
 }
 DYLD_INTERPOSE(my_CPSRegisterChild, CPSRegisterChild)
@@ -348,13 +398,14 @@ static long h_dstr(long a,long b,long c,long d,long e,long f,long g,long h){ cha
 static bal_fn o_fsd; static int fsd_n; static int fsd_all = 1; static volatile int fsd_err_budget;   /* "!fslog N": log the next N failing host File Manager calls (vref_fix.h) */
 static long h_fsd(long a,long b,long c,long d,long e,long f,long g,long h)
 {
-    long r = o_fsd(a,b,c,d,e,f,g,h);
-    if (b && fsd_all && fsd_n++ < 400) {
-        unsigned char *pb = (unsigned char *)b; char nm[64] = "";
+    long in = a > 0x1000 ? *(long *)(a + 48) : 0, r = o_fsd(a,b,c,d,e,f,g,h);
+    if (a > 0x1000 && *(unsigned short *)(a + 6) == 0xa002) return r;
+    if (a > 0x1000 && fsd_all && fsd_n++ < atoi(cfg_get("CLASSICUS_FS_LOG"))) {      /* CLASSICUS_FS_LOG=N */
+        unsigned char *pb = (unsigned char *)a; char nm[64] = "";
         unsigned long np = *(unsigned long *)(pb + 18);
-        if (np && np < 0x40000000) { unsigned n = *(unsigned char *)np; if (n > 60) n = 60; memcpy(nm, (char *)np + 1, n); nm[n] = 0; }
-        fprintf(stderr, "[fs] sel=0x%lx trap=0x%04x ioResult=%d vref=%d dirID=%ld name='%s' ret=%ld\n", a,
-            *(unsigned short *)(pb + 6), *(short *)(pb + 16), *(short *)(pb + 22), *(long *)(pb + 48), nm, r);
+        if (np > 0x1000 && np < 0x40000000) { unsigned n = *(unsigned char *)np; if (n > 60) n = 60; memcpy(nm, (char *)np + 1, n); nm[n] = 0; }
+        fprintf(stderr, "[fs] %lx %lx %lx %lx in %ld/%ld %ld %ld trap=0x%04x ioResult=%d vref=%d index=%d dirID=%ld name='%s' ret=%ld\n", a, b, c, g & 0xffff, in, *(long *)(pb + 78), *(long *)(pb + 82), *(long *)(pb + 90),
+            *(unsigned short *)(pb + 6), *(short *)(pb + 16), *(short *)(pb + 22), *(short *)(pb + 28), *(long *)(pb + 48), nm, r);
     }
     return r;
 }
@@ -384,6 +435,16 @@ static int my_statfs(const char *p, struct statfs *b)
 { static int n; int r = statfs(p, b);
   if (hfs_on(&n) || fs_trace(r)) fprintf(stderr, "[host] statfs(\"%s\") = %d -> on=%s from=%s fsid=%lx:%lx\n", p, r, r ? "" : b->f_mntonname, r ? "" : b->f_mntfromname, r ? 0 : (unsigned long)b->f_fsid.val[0], r ? 0 : (unsigned long)b->f_fsid.val[1]); return r; }
 DYLD_INTERPOSE(my_statfs, statfs)
+/* Mac OS 9 finds its System Folder by the disk's "blessed folder" for Mac OS 9. TBE writes the chosen System Folder there each time and
+   goes on with it only if that worked. The disk Mac OS X starts from belongs to root, and on an Intel Mac TBE is the user: Mac OS 9 then
+   had no System Folder and stopped with "file system map inconsistent". TBE's own copy is all that Mac OS 9 needs. */
+static int cl_setattrlist(const char *p, void *al, void *buf, size_t sz, unsigned long opt)
+{
+    struct attrlist *a = (struct attrlist *)al; int r = setattrlist(p, al, buf, sz, opt);
+    if (r && a && a->commonattr == ATTR_CMN_FNDRINFO && a->volattr == ATTR_VOL_INFO) { fprintf(stderr, "[classicus] blessed folder of %s: not written (%s)\n", p, strerror(errno)); r = 0; }
+    return r;
+}
+DYLD_INTERPOSE(cl_setattrlist, setattrlist)
 static int my_getattrlist(const char *p, void *al, void *buf, size_t sz, unsigned long opt)
 { static int n; int r = getattrlist(p, al, buf, sz, opt); struct attrlist *a = (struct attrlist *)al;
   if (hfs_on(&n) || fs_trace(r)) { fprintf(stderr, "[host] getattrlist(\"%s\", common=0x%lx vol=0x%lx dir=0x%lx file=0x%lx, sz=%lu) = %d", p, (unsigned long)a->commonattr, (unsigned long)a->volattr, (unsigned long)a->dirattr, (unsigned long)a->fileattr, (unsigned long)sz, r);
@@ -418,6 +479,7 @@ static int bb_fix(short *v, const char *who)
     if (bb_count++ < 3) fprintf(stderr, "[classicus] %s: vRefNum -1 -> %d\n", who, bb_host);
     *v = bb_host; return 1;
 }
+__attribute__((visibility("default"))) short classicus_host_vref(short v) { bb_fix(&v, "desktop database"); return v; }     /* for the Intel version's desktop database */
 static int hfs_log_vref(int s) { static int n; return s && hfs_on(&n); }
 /* "!fslog N": log the next N failing host File Manager calls; "!fslog -N": the next N calls, failing or not.
    nsvErr (-35) is always logged (first 40). */
@@ -461,6 +523,7 @@ static void cl_fix_volparms(void *pb, OSErr e)
    runs as always, and the Finder is started beside it, like an application.
    Here: take the Finder off the list as Mac OS 9 reads it. The files stay as they are. Entries: 50 bytes, type, creator, two
    versions, name. */
+static int classic_sysfolder_path(char *out, size_t n);
 #define CL_FINDER_KEY CFSTR("UseRealFinder")
 static int cl_real_finder(void)
 {
@@ -483,6 +546,36 @@ static void cl_allow_finder(char *b, long n)
     if (n < 200 || n > 0x100000 || !b) return;
     for (i = 0; i + 58 <= n; i++) if (b[i] == 'F' && !memcmp(b + i, e, 16) && !memcmp(b + i + 50, "cdevdlsu", 8)) {
         memcpy(b + i + 4, "\0\0\0\0", 4); fprintf(stderr, "[classicus] the Finder is allowed to run\n"); }
+}
+/* When a full Mac OS 9 has the extension Desktop PrintMonitor, the Finder makes desktop printers out of the printers of Mac OS X and puts folders for them
+   on the desktop, and the jobs stay there and fail with error -877. It leaves that alone if there is no file with that name (in its STR# 7200, in its
+   language) in the Extensions folder. So it gets to read another name there. */
+static unsigned char cl_dtp_name[32];
+static void cl_no_desktop_printers(short ref, unsigned char *b, long n)
+{
+    int len = cl_dtp_name[0]; unsigned char *q = b, *e = b + n - len; FSRef r; HFSUniStr255 nm; FSCatalogInfo ci;
+    if (!len || n <= len || n > 0x100000 || !b) return;
+    for (; q < e && (q = memchr(q, len, e - q)); q++) {
+        if (memcmp(q, cl_dtp_name, len + 1)) continue;
+        if (FSGetForkCBInfo(ref, 0, NULL, NULL, NULL, &r, &nm) || !nm.length || FSGetCatalogInfo(&r, kFSCatInfoFinderInfo, &ci, 0, 0, 0) || ((FileInfo *)ci.finderInfo)->fileCreator != 'MACS') return;
+        q[len] = '_'; fprintf(stderr, "[classicus] no desktop printers in the Mac OS 9 Finder: Mac OS X does the printing\n");
+    }
+}
+/* Started like an application, it gets the memory its SIZE resource asks for, 940 KB. That is gone after some fifty changes of the number of colours, or
+   with many windows, and then its windows stay empty. Give it 8 MB, in the same way: in the file it is a length of 10 bytes, flags, and what it would like
+   and what it needs at least. */
+static void cl_more_for_finder(short ref, unsigned char *b, long n)
+{
+    static const unsigned char ten[4] = { 0, 0, 0, 10 }; unsigned char *q = b, *e = b + n - 14; UInt32 v[2]; static int told;
+    if (n < 14 || n > 0x100000 || !b) return;
+    for (; q <= e && (q = memchr(q, 10, e - q + 4)); q++) {
+        FSRef r; HFSUniStr255 nm; UInt8 path[1024]; char sys[1024];
+        if (q < b + 3 || q - 3 > e || memcmp(q - 3, ten, 4)) continue;
+        memcpy(v, q + 3, 8); if (v[0] < 0x40000 || v[0] >= 0x800000 || v[1] > v[0] || v[1] < 0x8000 || (v[0] & 0x3ff) || (v[1] & 0x3ff)) continue;
+        if (FSGetForkCBInfo(ref, 0, NULL, NULL, NULL, &r, &nm) || !nm.length || FSRefMakePath(&r, path, sizeof path)) return;     /* a resource fork */
+        classic_sysfolder_path(sys, sizeof sys - 8); strcat(sys, "/Finder"); if (strcmp((char *)path, sys)) return;
+        v[0] = 0x800000; v[1] = 0x200000; memcpy(q + 3, v, 8); if (!told++) fprintf(stderr, "[classicus] 8 MB for the Mac OS 9 Finder\n");
+    }
 }
 #include "fs_errlog.h"
 
@@ -509,6 +602,88 @@ static int classic_sysfolder_path(char *out, size_t n)
     if (!ok) { strncpy(out, "/System Folder", n); out[n - 1] = 0; }
     return 1;
 }
+/* These folders have other names in a Mac OS 9 in another language. Its System file has a list, 'nfd#': the number of folders (2 bytes) and 4 bytes, then for each
+   one its type, flags, 'relf' for one in another folder, that folder's type, 'icon', the icon and 4 bytes, the name (in the script of that Mac OS 9, filled up
+   to an even length) and 4 bytes. */
+extern OSStatus UpgradeScriptInfoToTextEncoding(ScriptCode, LangCode, RegionCode, ConstStr255Param, TextEncoding *);
+static struct { OSType t, in; char name[256]; } cl_nfd[160]; static int cl_nnfd = -1; static TextEncoding cl_os9_enc = kTextEncodingMacRoman;
+/* Not with the Resource Manager: Classic reads its language from the same file at the same time on another thread, and closing it here would close it there. */
+static unsigned char *cl_rsrc(short f, SInt64 size, OSType want, short id, UInt32 *len)     /* no len: just whether there is one of this type */
+{
+    UInt32 h[4], l, i, j; unsigned char *m = 0, *r = 0, *t; ByteCount n;
+    if (FSReadFork(f, fsFromStart, 0, 16, h, &n) || (SInt64)h[1] + h[3] > size || h[3] < 30 || h[3] > 0x200000 || !(m = malloc(h[3]))) return 0;
+    if (!FSReadFork(f, fsFromStart, h[1], h[3], m, &n) && (l = *(UInt16 *)(m + 24)) + 2 <= h[3]) {
+        t = m + l; l = h[3] - l;     /* the list of types */
+        for (i = 0; *(UInt16 *)t != 0xffff && i <= *(UInt16 *)t && 10 + 8 * i <= l; i++) if (*(UInt32 *)(t + 2 + 8 * i) == want) {
+            if (!len) return m;
+            for (j = 0; j <= *(UInt16 *)(t + 6 + 8 * i); j++) {
+                UInt32 at = *(UInt16 *)(t + 8 + 8 * i) + 12 * j, sz; if (at + 12 > l) break;
+                if (*(short *)(t + at) != id) continue;
+                at = h[0] + (*(UInt32 *)(t + at + 4) & 0xffffff);
+                if (!FSReadFork(f, fsFromStart, at, 4, &sz, &n) && sz && sz < 0x100000 && (r = malloc(sz))) { if (FSReadFork(f, fsFromStart, at + 4, sz, r, &n)) { free(r); r = 0; } else *len = sz; }
+                goto done;
+            }
+        }
+    }
+done:
+    free(m); return r;
+}
+static int cl_system_file(const char *sys, FSRef *r)     /* it has another name in some languages: go by its type */
+{
+    DIR *d = opendir(sys); struct dirent *e; int found = 0; if (!d) return 0;
+    while (!found && (e = readdir(d))) {
+        char p[1280]; FSCatalogInfo ci; if (e->d_name[0] == '.') continue; snprintf(p, sizeof p, "%s/%s", sys, e->d_name);
+        if (FSPathMakeRef((UInt8 *)p, r, 0) || FSGetCatalogInfo(r, kFSCatInfoFinderInfo | kFSCatInfoNodeFlags, &ci, 0, 0, 0) || (ci.nodeFlags & kFSNodeIsDirectoryMask) || ((FileInfo *)ci.finderInfo)->fileType != 'zsys') continue;
+        found = 1;
+    }
+    closedir(d); return found;
+}
+static short cl_open_rsrc(FSRef *r, SInt64 *size)
+{
+    HFSUniStr255 rn; FSCatalogInfo ci; short f; if (FSGetCatalogInfo(r, kFSCatInfoRsrcSizes, &ci, 0, 0, 0)) return -1;
+    *size = ci.rsrcLogicalSize; FSGetResourceForkName(&rn); return FSOpenFork(r, rn.length, rn.unicode, fsRdPerm, &f) ? -1 : f;
+}
+static void cl_read_nfd(const char *sys)
+{
+    DIR *d; short f = -1; SInt64 size = 0; unsigned char *b; UInt32 len = 0; TextEncoding enc = kTextEncodingMacRoman; int script = 0, lang = 0, n = 0; FSRef r;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&m); if (cl_nnfd >= 0 || !(d = opendir(sys))) { if (cl_nnfd < 0) cl_nnfd = 0; pthread_mutex_unlock(&m); return; }
+    closedir(d);
+    if (cl_system_file(sys, &r)) f = cl_open_rsrc(&r, &size);
+    if (f != -1) {
+        if ((b = cl_rsrc(f, size, 'itlc', 0, &len))) { if (len >= 2) script = *(short *)b; free(b); }
+        if ((b = cl_rsrc(f, size, 'itlb', script, &len))) { if (len >= 14) lang = ((short *)b)[6]; free(b); }
+        if (UpgradeScriptInfoToTextEncoding(script, lang, kTextRegionDontCare, 0, &enc)) enc = script;
+        if ((b = cl_rsrc(f, size, 'nfd#', 0, &len))) {
+            UInt32 q = 6; int left = len > 6 ? *(UInt16 *)b : 0;
+            for (; left-- > 0 && q + 29 <= len && n < 160; ) {
+                int nl = b[q + 28]; CFStringRef c; if (q + 29 + nl > len) break;
+                if (nl && *(UInt32 *)(b + q + 8) == 'relf' && (c = CFStringCreateWithBytes(0, b + q + 29, nl, enc, false))) {
+                    if (CFStringGetFileSystemRepresentation(c, cl_nfd[n].name, sizeof cl_nfd[0].name) && !strchr(cl_nfd[n].name, '/')) { cl_nfd[n].t = *(UInt32 *)(b + q); cl_nfd[n].in = *(UInt32 *)(b + q + 12); n++; }
+                    CFRelease(c); }
+                q += 28 + ((nl + 2) & ~1) + 4;
+            }
+            free(b);
+        }
+        FSCloseFork(f);
+    }
+    cl_os9_enc = enc; cl_nnfd = n; pthread_mutex_unlock(&m);
+    { char p[64], w[12]; int o; snprintf(p, sizeof p, "/tmp/classicus-%d.script", (int)getuid()); cl_as_user(); unlink(p);     /* for the titles of printed documents */
+      if ((o = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644)) >= 0) { write(o, w, snprintf(w, sizeof w, "%d\n", script)); close(o); } cl_as_root(); }
+    fprintf(stderr, "[classicus] Mac OS 9 has script %d, language %d; %d folder names (encoding %lx)\n", script, lang, n, (unsigned long)enc);
+}
+/* the folder of this type in the System Folder, by the name it has there */
+static int cl_nfd_path(const char *sys, OSType t, char *out, size_t n)
+{
+    int i, depth = 0; char tail[1024] = "", x[1024];
+    if (cl_nnfd < 0) cl_read_nfd(sys);
+    while (t != 'macs' && depth++ < 4) {
+        for (i = 0; i < cl_nnfd && cl_nfd[i].t != t; i++) ; if (i == cl_nnfd) return 0;
+        snprintf(x, sizeof x, "/%s%s", cl_nfd[i].name, tail); strcpy(tail, x); t = cl_nfd[i].in;
+    }
+    if (t != 'macs' || !tail[0]) return 0;
+    snprintf(out, n, "%s%s", sys, tail); return 1;
+}
 static OSErr classic_findfolder(OSType t, Boolean create, FSRef *ref)
 {
     char path[1024]; int i; OSStatus e;
@@ -517,7 +692,11 @@ static OSErr classic_findfolder(OSType t, Boolean create, FSRef *ref)
     if (!classic_folders[i].t) { fprintf(stderr, "[classicus] FindFolder(kClassicDomain, '%.4s'): unknown type\n", (char *)&t); return fnfErr; }
     { const char *skip = cfg_get("CLASSICUS_FF_SKIP"); char hex[16]; snprintf(hex, sizeof hex, "%08lx", (unsigned long)t);
       if (skip && strstr(skip, hex)) { fprintf(stderr, "[classicus] FindFolder(kClassicDomain, '%.4s'): skipped by config\n", (char *)&t); return fnfErr; } }
-    if (*classic_folders[i].sub) { strlcat(path, "/", sizeof path); strlcat(path, classic_folders[i].sub, sizeof path); }
+    if (*classic_folders[i].sub) {
+        char own[1024]; int has = strncmp(classic_folders[i].sub, "../", 3) && cl_nfd_path(path, t, own, sizeof own);
+        strlcat(path, "/", sizeof path); strlcat(path, classic_folders[i].sub, sizeof path);
+        if (has && (!access(own, F_OK) || access(path, F_OK))) strlcpy(path, own, sizeof path);     /* the English name only if just that one is there */
+    }
     e = FSPathMakeRef((const UInt8 *)path, ref, NULL);
     if (e == fnfErr && create && mkdir(path, 0775) == 0) e = FSPathMakeRef((const UInt8 *)path, ref, NULL);
     fprintf(stderr, "[classicus] FindFolder(kClassicDomain, '%.4s') -> \"%s\" = %ld\n", (char *)&t, path, (long)e);
@@ -525,7 +704,7 @@ static OSErr classic_findfolder(OSType t, Boolean create, FSRef *ref)
 }
 static OSErr vf_FSFindFolder(short v, OSType t, Boolean c, FSRef *r)
 {
-    if (v == kClassicDomain) return classic_findfolder(t, c, r);
+    if (v == kClassicDomain && !cl_tiger()) return classic_findfolder(t, c, r);
     bb_fix(&v, "FSFindFolder"); return FSFindFolder(v, t, c, r);
 }
 DYLD_INTERPOSE(vf_FSFindFolder, FSFindFolder)
@@ -542,10 +721,40 @@ static OSErr vf_FindFolder(short v, OSType t, Boolean c, short *fv, long *fd)
 DYLD_INTERPOSE(vf_FindFolder, FindFolder)
 
 /* Private CarbonCore: TBE tells the File Manager which host volume is the Blue Box (Classic) volume. */
-extern void _FSSetBlueBoxVolume(long v);
+#include <dlfcn.h>
 static void my_FSSetBlueBoxVolume(long v)
-{ fprintf(stderr, "[classicus] _FSSetBlueBoxVolume(%ld / 0x%lx)\n", v, v); bb_dev = v; bb_host = 0; _FSSetBlueBoxVolume(v); }
-DYLD_INTERPOSE(my_FSSetBlueBoxVolume, _FSSetBlueBoxVolume)
+{ fprintf(stderr, "[classicus] _FSSetBlueBoxVolume(%ld / 0x%lx)\n", v, v); bb_dev = v; bb_host = 0; { void (*f)(long) = (void (*)(long))dlsym(RTLD_DEFAULT, "_FSSetBlueBoxVolume"); if (f && (void *)f != (void *)my_FSSetBlueBoxVolume) f(v); } }   /* gone in 10.6 */
+__attribute__((used)) static struct cl_rebind _rb_fsset __attribute__((section("__DATA,__cl_rebind"))) = { "__FSSetBlueBoxVolume", (void *)&my_FSSetBlueBoxVolume };
+
+/* Classic brings files for the System Folder in 15 languages, by the number of Mac OS 9's language, and gives up if it has none for it. Tiger never had any for
+   the others (Polish, Russian, Greek, Czech, Turkish...). The files that matter are the same in all of them, so those get the English ones; Flemish the Dutch ones.
+   A language that 10.4 has, but this Mac lacks, is for Classicus Setup. Numbers after the last one on Classic's list give it something that isn't a name. */
+static CFURLRef cl_CFBundleCopyResourceURLForLocalization(CFBundleRef b, CFStringRef name, CFStringRef type, CFStringRef dir, CFStringRef loc)
+{
+    static const char *has[] = { "English", "French", "German", "Italian", "Dutch", "sv", "Spanish", "da", "pt", "no", "Japanese", "fi", "zh_TW", "ko", "zh_CN", 0 };
+    CFURLRef u = CFBundleCopyResourceURLForLocalization(b, name, type, dir, loc); char l[64] = ""; int i;
+    if (u || !loc || !CFStringGetCString(loc, l, sizeof l, kCFStringEncodingUTF8)) return u;
+    for (i = 0; has[i]; i++) if (!strcmp(l, has[i])) { fprintf(stderr, "[classicus] Classic's files for \"%s\" aren't installed\n", l); return 0; }
+    if (!strcmp(l, "Flemish")) u = CFBundleCopyResourceURLForLocalization(b, name, type, dir, CFSTR("Dutch"));
+    if (!u) u = CFBundleCopyResourceURLForLocalization(b, name, type, dir, CFSTR("English"));
+    fprintf(stderr, "[classicus] 10.4 has no files for \"%s\": the %s ones\n", l, strcmp(l, "Flemish") ? "English" : "Dutch"); return u;
+}
+DYLD_INTERPOSE(cl_CFBundleCopyResourceURLForLocalization, CFBundleCopyResourceURLForLocalization)
+static CFStringRef cl_CFStringCreateWithCString(CFAllocatorRef a, const char *c, CFStringEncoding e)
+{ if ((unsigned long)c + 1 < 0x1001) { fprintf(stderr, "[classicus] a language that Classic doesn't know\n"); c = "English"; } return CFStringCreateWithCString(a, c, e); }
+DYLD_INTERPOSE(cl_CFStringCreateWithCString, CFStringCreateWithCString)
+
+/* Before a disk is ejected, Mac OS X asks every program that uses the File Manager. Classic has a thread to answer, but from 10.5 on the File Manager also has
+   the main thread do it, which is Mac OS 9's: a game that never pauses there kept every disk of the Mac from being ejected, and disk images from being made. */
+extern OSStatus _FSScheduleFileVolumeOperations(CFRunLoopRef, CFStringRef);
+static OSStatus cl_FSScheduleFileVolumeOperations(CFRunLoopRef l, CFStringRef mode)
+{
+    OSStatus r = _FSScheduleFileVolumeOperations(l, mode), (*un)(CFRunLoopRef, CFStringRef) = dlsym(RTLD_DEFAULT, "_FSUnscheduleFileVolumeOperations");
+    CFRunLoopRef (*mainloop)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain"), m = mainloop ? mainloop() : 0;
+    if (!cl_tiger() && !cl_host_104() && un && m && m != l) { long a = un(m, kCFRunLoopCommonModes), b = un(m, kCFRunLoopDefaultMode); fprintf(stderr, "[classicus] disks: answered by a thread of their own (%ld, %ld, %ld)\n", (long)r, a, b); }
+    return r;
+}
+DYLD_INTERPOSE(cl_FSScheduleFileVolumeOperations, _FSScheduleFileVolumeOperations)
 
 /* ---- CPS call log (CLASSICUS_CPS_LOG=N: first N calls of each) ---- */
 typedef long (*cps8)(long,long,long,long,long,long,long,long);
@@ -559,7 +768,7 @@ static int cl_is_105(void);
    crashes. Leave a note instead: Classicus.app sees that TBE has gone and starts it. */
 static long cl_CPSLaunchApplication(long a,long b,long c,long d,long e,long f,long g,long h)
 {
-    if (cl_is_105()) {
+    if (cl_is_105() || cl_host_104()) {
         char p[64]; int fd; snprintf(p, sizeof p, "/tmp/classicus-%d.restart", (int)getuid());
         cl_as_user(); unlink(p); fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600); if (fd >= 0) close(fd); cl_as_root();
         fprintf(stderr, "[classicus] Mac OS 9 was restarted: Classicus starts Classic again\n");
@@ -572,7 +781,56 @@ extern long CPSPBLaunchApplication(long,long,long,long,long,long,long,long);
 /* Mac OS 9 offers everything it launches (Apple menu items...) to the host first. For a Mac OS 9 program 10.4 answers
    1027 and Mac OS 9 launches it itself; 10.5's LaunchServices says kLSNoClassicEnvironmentErr, which Mac OS 9 takes
    for a failure. */
-static long cl_CPSPBLaunchApplication(long a,long b,long c,long d,long e,long f,long g,long h) { static int n; long r0 = CPSPBLaunchApplication(a,b,c,d,e,f,g,h), r = r0 == -10828 ? 1027 : r0; if (cps_on(&n) || r != r0) { fprintf(stderr, "[cps] <%s> CPSPBLaunchApplication(0x%lx, 0x%lx, 0x%lx, 0x%lx) = %ld", cl_curapp(), a,b,c,d, r); if (a > 0x1000 && a < 0xf0000000 && (a & 3) == 0) { unsigned long *p = (unsigned long *)a; fprintf(stderr, "  [*a: %lx %lx]", p[0], p[1]); } fputc(10, stderr); } return r; }
+/* a Mac OS 9 application: a file with a resource fork, no 'carb' resource, not Mach-O. 10.5 answers -10828 for these;
+   10.6 tries to start them itself and crashes. */
+static int cl_is_os9_app(const char *path)
+{
+    struct stat st; FSRef r; FSCatalogInfo ci; int fd; UInt32 m = 0; short rf; int os9; HFSUniStr255 rn; unsigned char *b;
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) return 0;
+    if ((fd = open(path, O_RDONLY)) >= 0) { read(fd, &m, 4); close(fd); }
+    if (m == 0xfeedface || m == 0xcefaedfe || m == 0xcafebabe || (m >> 16) == 0x2321) return 0;
+    if (FSPathMakeRef((const UInt8 *)path, &r, 0) || FSGetCatalogInfo(&r, kFSCatInfoFinderInfo | kFSCatInfoRsrcSizes, &ci, 0, 0, 0) || !ci.rsrcLogicalSize) return 0;
+    FSGetResourceForkName(&rn); if (FSOpenFork(&r, rn.length, rn.unicode, fsRdPerm, &rf)) return 1;
+    os9 = !(b = cl_rsrc(rf, ci.rsrcLogicalSize, 'carb', 0, NULL)); free(b); FSCloseFork(rf); return os9;
+}
+/* Mac OS 9's print jobs on an Intel Mac with 10.4. LaserWriter 8 has the printer's little application (PrinterProxy) open the
+   job, a file with PostScript in it. PrinterProxy looks for "%!PS" at the start and, on Intel, gets the four letters the wrong way
+   round: it took the job for a text, and TextEdit printed a hundred pages of program. A name that ends with .ps convinces it too, so it
+   gets a copy with one. (LaserWriter 8 still wants its own file: it says that it can't print when that is gone.) */
+static int cl_name_jobs(AppleEvent *ae)
+{
+    AEDescList in = {typeNull, 0}, out = {typeNull, 0}; long n = 0, i; int hits = 0; OSStatus e;
+    if (!cl_host_104() || AEGetParamDesc(ae, keyDirectObject, typeAEList, &in)) return 0;
+    AECountItems(&in, &n); e = AECreateList(NULL, 0, 0, &out);
+    for (i = 1; i <= n && !e; i++) {
+        FSRef r; AEKeyword k; DescType t; Size sz; UInt8 path[1024]; char to[1040], m[4] = "", *b; int fd; AliasHandle a = NULL;
+        if ((e = AEGetNthPtr(&in, i, typeFSRef, &k, &t, &r, sizeof r, &sz)) || (e = FSRefMakePath(&r, path, sizeof path))) break;
+        b = strrchr((char *)path, '/'); b = b ? b + 1 : (char *)path;
+        if (!strncmp(b, "TemporaryCustom_PS_File", 23) && strcmp(b + strlen(b) - 3, ".ps") && (fd = open((char *)path, O_RDONLY)) >= 0) {
+            read(fd, m, 4); close(fd); snprintf(to, sizeof to, "%s.ps", path);
+            if (!memcmp(m, "%!PS", 4)) {
+                int j, o = -1, ok = 0; ssize_t got; char *buf = malloc(65536);
+                for (j = 2; (o = open(to, O_WRONLY | O_CREAT | O_EXCL, 0600)) < 0 && errno == EEXIST && j < 1000; j++) snprintf(to, sizeof to, "%s.%d.ps", path, j);
+                if (buf && o >= 0 && (fd = open((char *)path, O_RDONLY)) >= 0) { while ((got = read(fd, buf, 65536)) > 0 && write(o, buf, got) == got) ; ok = !got; close(fd); }
+                if (o >= 0) close(o); free(buf);
+                if (ok && !FSPathMakeRef((UInt8 *)to, &r, NULL)) hits++; else if (o >= 0) unlink(to);
+            }
+        }
+        if (!(e = FSNewAliasMinimal(&r, &a)) && a) { HLock((Handle)a); e = AEPutPtr(&out, 0, typeAlias, *a, GetHandleSize((Handle)a)); DisposeHandle((Handle)a); }
+    }
+    if (hits && !e) e = AEPutParamDesc(ae, keyDirectObject, &out);
+    if (hits) fprintf(stderr, "[print] a job of Mac OS 9 for PrinterProxy (%ld)\n", (long)e);
+    AEDisposeDesc(&in); AEDisposeDesc(&out); return hits && !e;
+}
+/* the same for the event in a launch request: flags (2: there is one), the flattened event, its size, 'aevt' */
+static void cl_name_launch_jobs(const char *path, unsigned long *b)
+{
+    AppleEvent ae = {typeNull, 0}; Size n = 0; static char *mine; const char *x = path ? strrchr(path, '/') : 0;
+    if (!cl_host_104() || !x || strcmp(x, "/PrinterProxy") || (unsigned long)b < 0x1000 || !(b[0] & 2) || b[3] != 'aevt' || AEUnflattenDesc((Ptr)b[1], &ae)) return;
+    if (cl_name_jobs(&ae)) { free(mine); n = AESizeOfFlattenedDesc(&ae); if ((mine = malloc(n)) && !AEFlattenDesc(&ae, mine, n, &n)) { b[1] = (unsigned long)mine; b[2] = n; } }
+    AEDisposeDesc(&ae);
+}
+static long cl_CPSPBLaunchApplication(long a,long b,long c,long d,long e,long f,long g,long h) { static int n; cl_name_launch_jobs((const char *)a, (unsigned long *)e); long r0 = a && cl_is_os9_app((const char *)a) ? -10828 : CPSPBLaunchApplication(a,b,c,d,e,f,g,h), r = r0 == -10828 ? 1027 : r0; if (cps_on(&n) || r != r0) { fprintf(stderr, "[cps] <%s> CPSPBLaunchApplication(0x%lx, 0x%lx, 0x%lx, 0x%lx) = %ld", cl_curapp(), a,b,c,d, r); if (a > 0x1000 && a < 0xf0000000 && (a & 3) == 0) { unsigned long *p = (unsigned long *)a; fprintf(stderr, "  [*a: %lx %lx]", p[0], p[1]); } fputc(10, stderr); } return r; }
 DYLD_INTERPOSE(cl_CPSPBLaunchApplication, CPSPBLaunchApplication)
 extern long CPSMarkChildWindow(long,long,long,long,long,long,long,long);
 /* 10.4 tied each window to its Classic child process (CPSMarkChildWindow) and removed a child's windows when it
@@ -583,7 +841,7 @@ static long cl_CPSMarkChildWindow(long a,long b,long c,long d,long e,long f,long
     CL_PSN_IN(b) static int n; long r = CPSMarkChildWindow(a,b,c,d,e,f,g,h);
     UInt32 low = ((unsigned long)b > 0x1000 && (b & 3) == 0) ? ((UInt32 *)b)[1] : 0;
     if (cps_on(&n) || cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[cps] CPSMarkChildWindow(0x%lx, %lx, %lx, %lx; psn %lx) = %ld <%s>\n", a, b, c, d, (unsigned long)low, r, cl_curapp());
-    if (r == -600 && low && (low & 0xffff) == 1) {
+    if ((r == -600 || (cl_tiger() && !r)) && low && (low & 0xffff) == 1) {
         int i; for (i = 0; i < cl_nwowner && cl_wowner[i].wid != a; i++) ;
         if (i == cl_nwowner && cl_nwowner < 512) cl_nwowner++;
         if (i < 512) { cl_wowner[i].wid = a; cl_wowner[i].low = low; }
@@ -611,7 +869,8 @@ static int cl_skip_self(const ProcessSerialNumber *p)
         for (i = 0; i < 64; i++) if (c[i].pid == pid) return c[i].proxy;
         {   struct kinfo_proc k; size_t l = sizeof k; int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid }, y;
             if (sysctl(mib, 4, &k, &l, 0, 0) || l < sizeof k) return 0;
-            y = !strncmp(k.kp_proc.p_comm, "ClassicDockProxy", MAXCOMLEN);
+            y = !strncmp(k.kp_proc.p_comm, "ClassicDockProxy", 15)     /* 10.5 leaves out the 16th letter on Intel */;
+            if (!y && time(0) - k.kp_proc.p_starttime.tv_sec < 15) return 0;     /* it may not have its own name yet: look again */
             i = n++ & 63; c[i].proxy = y; c[i].pid = pid; return y; }
     }
 }
@@ -645,6 +904,20 @@ static int cl_dequeue(struct cl_req *out)
     if (cl_qh != cl_qt) { *out = cl_q[cl_qh]; cl_qh = (cl_qh + 1) % 32; ok = 1; }
     pthread_mutex_unlock(&cl_qm); return ok;
 }
+static volatile double cl_done_at;     /* when Mac OS 9 had last finished opening something */
+static volatile double cl_term_at;     /* when Mac OS 9 was told to end a program by force */
+static UInt32 cl_killed;     /* the application that was forced to quit last: once only, ending it again while Mac OS 9 is still at it hangs Mac OS 9 */
+/* Mac OS 9 crashes when it is told to open or end something while it is still ending an application: one at a time */
+static struct cl_child *cl_kid(UInt32 low);
+static volatile UInt32 cl_out_id; static volatile double cl_out_t; static char cl_out_name[256]; static volatile double cl_kill_end, cl_kill_start;
+static void cl_settle(void)
+{
+    double t0 = cl_now(); int b;
+    do { pthread_mutex_lock(&cl_qm); b = cl_qh != cl_qt || cl_out_id; pthread_mutex_unlock(&cl_qm);
+         if (cl_kill_end < cl_kill_start && cl_now() - cl_kill_start < 14) b = 1; else if (cl_now() - cl_kill_end < 1.5) b = 1;
+         if (cl_now() - cl_mode_time < 8) b = 1;
+         if (b) usleep(100000); } while (b && cl_now() - t0 < 15);
+}
 static void cl_enqueue_req(UInt32 type, UInt32 low, const char *path)
 {
     pthread_mutex_lock(&cl_qm);
@@ -660,21 +933,23 @@ static long cl_CPSDequeueServiceReq(long a,long b,long c,long d,long e,long f,lo
     if (a && cl_dequeue(&rq)) {
         UInt32 *r = (UInt32 *)a; vm_address_t buf = 0; size_t len = strlen(rq.path);
         if (rq.type) {   /* +8/+c: the process to terminate, hide or show */
+            if (rq.type == 1) cl_term_at = cl_now();
             memset(r, 0, 0x28); r[0] = rq.type; r[1] = cl_next_id++; r[3] = rq.low;
             if (rq.type != 1) cl_hs_req[r[1] % 32].id = r[1]; cl_hs_req[r[1] % 32].low = rq.low; cl_hs_req[r[1] % 32].hide = rq.type == 2;
-            fprintf(stderr, "[classicus] service request %08lx: %s child %lx\n", (unsigned long)r[1], rq.type == 1 ? "terminate" : rq.type == 2 ? "hide" : "show", (unsigned long)rq.low);
+            fprintf(stderr, "[classicus] service request %08lx: %s child %lx\n", (unsigned long)r[1], rq.type == 1 ? "terminate" : rq.type == 2 ? "hide" : "show", (unsigned long)rq.low); cl_out_name[0] = 0; cl_out_t = cl_now(); cl_out_id = r[1];
             return 0;
         }
         if (vm_allocate(mach_task_self(), &buf, len, TRUE) == KERN_SUCCESS) {
             memcpy((void *)buf, rq.path, len);
             memset(r, 0, 0x28);
             r[0] = 0; r[1] = cl_next_id++; r[4] = 0x00070000; r[6] = (UInt32)buf; r[7] = len;
-            fprintf(stderr, "[classicus] service request %08lx: launch \"%s\"\n", (unsigned long)r[1], rq.path);
+            fprintf(stderr, "[classicus] service request %08lx: launch \"%s\"\n", (unsigned long)r[1], rq.path); strlcpy(cl_out_name, strrchr(rq.path, '/') ? strrchr(rq.path, '/') + 1 : rq.path, sizeof cl_out_name); cl_out_t = cl_now(); cl_out_id = r[1];
             return 0;
         }
     }
     { long res = CPSDequeueServiceReq(a,b,c,d,e,f,g,h);
-      if (res == 0 && a) dump_mem("CPSDequeueServiceReq buffer (native)", a, 64);
+      if (res == 0 && a && ((UInt32 *)a)[0] == 1) { cl_killed = ((UInt32 *)a)[3]; cl_term_at = cl_now(); }
+      if (res == 0 && a && cfg_get("CLASSICUS_CPS_LOG")) dump_mem("CPSDequeueServiceReq buffer (native)", a, 64);
       return res; }
 }
 DYLD_INTERPOSE(cl_CPSDequeueServiceReq, CPSDequeueServiceReq)
@@ -700,7 +975,7 @@ static long cl_LSOpenCFURLRef(CFURLRef u, CFURLRef *out)
 DYLD_INTERPOSE(cl_LSOpenCFURLRef, LSOpenCFURLRef)
 static long cl_CPSCompleteServiceReq(long a,long b,long c,long d,long e,long f,long g,long h)
 {
-    if ((a & 0xffff0000) == 0x43530000) { fprintf(stderr, "[classicus] service request %08lx completed: %ld\n", a, b);
+    if ((a & 0xffff0000) == 0x43530000) { fprintf(stderr, "[classicus] service request %08lx completed: %ld\n", a, b); if (cl_out_id == (UInt32)a) { cl_out_id = 0; cl_done_at = cl_now(); }
         if (cl_hs_req[a % 32].id == (UInt32)a) { cl_hs_req[a % 32].id = 0; if (!b) cl_set_hidden(cl_hs_req[a % 32].low, cl_hs_req[a % 32].hide); }   /* the window server does this on 10.4 */
         return 0; }
     return CPSCompleteServiceReq(a,b,c,d,e,f,g,h);
@@ -712,7 +987,15 @@ DYLD_INTERPOSE(cl_CPSCompleteServiceReq, CPSCompleteServiceReq)
 static const char *cl_fifo_path(void) { static char p[128]; if (!p[0]) snprintf(p, sizeof p, "/tmp/classicus-%d.fifo", (int)getuid()); return p; }
 static void cl_quit_child(UInt32 low);
 static const char *cl_ready_path(void) { static char p[128]; if (!p[0]) snprintf(p, sizeof p, "/tmp/classicus-%d.ready", (int)getuid()); return p; }
-static void cl_ready_cleanup(void) { char p[128]; snprintf(p, sizeof p, "/tmp/classicus-%d.apps", (int)getuid()); cl_as_user(); unlink(cl_ready_path()); unlink(cl_fifo_path()); unlink(p); cl_as_root(); }
+static const char *cl_asleep_path(void) { static char p[128]; if (!p[0]) snprintf(p, sizeof p, "/tmp/classicus-%d.asleep", (int)getuid()); return p; }
+static void cl_colors_file(int bits)     /* for the pane on 10.4: the number of colours, if it isn't millions */
+{
+    char p[128], b[8]; int fd; if (!cl_tiger()) return;
+    snprintf(p, sizeof p, "/tmp/classicus-%d.colors", (int)getuid()); cl_as_user(); unlink(p);
+    if (bits != 32 && (fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) >= 0) { write(fd, b, snprintf(b, sizeof b, "%d\n", bits)); close(fd); }
+    cl_as_root();
+}
+static void cl_ready_cleanup(void) { char p[128]; cl_colors_file(32); snprintf(p, sizeof p, "/tmp/classicus-%d.apps", (int)getuid()); cl_as_user(); unlink(cl_ready_path()); unlink(cl_asleep_path()); unlink(cl_fifo_path()); unlink(p); cl_as_root(); }
 static void cl_mark_ready(UInt32 fndr)
 {   /* line 1: TBE's pid; line 2: the Finder stand-in's (Classic Support's) fake PSN, for Classic.prefPane/.menu */
     int fd; cl_as_user(); fd = open(cl_ready_path(), O_WRONLY | O_CREAT | O_TRUNC, 0644); cl_as_root();
@@ -728,7 +1011,8 @@ static void cl_ae_relay(const char *req, const char *rep, UInt32 low);
 static int cl_kids_used(int i);
 static struct cl_child *cl_kid_at(int i);
 static void cl_front_request(unsigned long low);
-static void cl_synth(UInt32 type, UInt16 sub, UInt32 low);
+static void cl_colors(int bits);
+static void cl_awake(void); static void cl_synth(UInt32 type, UInt16 sub, UInt32 low);
 static void cl_poke(void);
 static int cl_child_hidden(UInt32 low), cl_is_child(UInt32 low);
 struct cl_child;
@@ -738,10 +1022,15 @@ static void *cl_fb_base_ext(void);
 static void cl_finder_start(void); static void cl_finder_window(int if_none);
 /* is this call made for the real Mac OS 9 Finder? (While Mac OS 9 starts, its Process Manager runs under the name "Finder" too.) */
 static int cl_in_finder(void);
-static void cl_quit_kid(int i);
+static void cl_quit_kid(int i); static void cl_finder_port_name(void); static void cl_end_front(UInt32 low);
+static void *cl_finder_switch(void *on);
+static void cl_finder_toggle(int on) { pthread_t t; if (!pthread_create(&t, 0, cl_finder_switch, (void *)(long)on)) pthread_detach(t); }
+static const char *cl_kid_name(UInt32 low); static const char *cl_curapp(void);
 static UInt32 cl_kid_low(int i);
+static void cl_tiger_front(UInt32 low);
+static volatile double cl_finder_front, cl_finder_born;     /* when it came to the front, when it started */
 static int cl_finder_ran;   /* the real Finder has run since Classic started */
-static OSType cl_kid_type(int i);
+static OSType cl_kid_type(int i); static int cl_kids_used_any(int i); static int cl_app_type(OSType t);
 /* applications (and Classic desk accessories / appe) are launched by service request, everything else via odoc */
 static int cl_is_application(const char *path)
 {
@@ -751,10 +1040,50 @@ static int cl_is_application(const char *path)
     if (ci.nodeFlags & kFSNodeIsDirectoryMask) return 0;
     return fi->fileType == 'APPL' || fi->fileType == 'appe' || fi->fileType == 'APPC' || fi->fileType == 'APPD' || fi->fileType == 'dfil' || fi->fileType == 'cdev' || fi->fileType == 'FNDR';
 }
+/* Mac OS 9 says it is ready before its last startup step, Classic Support UI, has run. A program that opens in between and
+   changes the number of colours does so behind our back, and its picture comes out garbled. The Intel version, which starts
+   more slowly, runs into that when a program is opened to start Classic: programs wait there until that step is over. */
+static volatile time_t cl_ready_at, cl_csui_done; static UInt32 cl_front_low;
+static int cl_csui_runs(void) { int i; for (i = 0; i < 256; i++) if (cl_kids_used_any(i) && cl_kid_type(i) == 'csui') return 1; return 0; }
+static volatile uint64_t cl_idled;
+static void cl_wait_started(void)
+{
+    static int intel = -1; int i, calm = 0; uint64_t was = cl_idled, at = mach_absolute_time();
+    if (intel < 0) intel = dlsym(RTLD_DEFAULT, "classicus_picture_diff") != 0;
+    if (!intel || cl_csui_done == 1) return;
+    for (i = 0; i < 200; i++) {
+        time_t now = time(0);
+        if (cl_csui_done && now > cl_csui_done + 1) break;
+        if (cl_ready_at && now > cl_ready_at + 70) break;      /* it didn't come (on a slow Mac it takes more than half a minute) */
+        {   /* it only comes when Classic Startup isn't there. Otherwise: when Mac OS 9 has had little to do for a second */
+            uint64_t t = mach_absolute_time(), d = cl_idled; calm = d - was > (t - at) / 2 ? calm + 1 : 0; was = d; at = t;
+            if (cl_ready_at && now > cl_ready_at + 5 && !cl_csui_runs() && (calm >= 2 || now > cl_ready_at + 30)) break; }
+        usleep(500000);
+    }
+    cl_csui_done = 1;
+}
+/* until Mac OS 9 has had little to do for a second, but not longer than this */
+static void cl_calm(double max)
+{
+    double end = cl_now() + max; int calm = 0; uint64_t was = cl_idled, at = mach_absolute_time(), t, d;
+    while (cl_now() < end && calm < 4) { usleep(250000); t = mach_absolute_time(); d = cl_idled; calm = d - was > (t - at) / 2 ? calm + 1 : 0; was = d; at = t; }
+}
+/* End an application: bring it to the front first and wait until it is there and at rest. Mac OS 9 (10.4's too) crashes or hangs when one that isn't in front is
+   ended; and one that is just putting up a dialog stays, and after a second time Mac OS 9 opens nothing any more. */
+static void cl_end_front(UInt32 low)
+{
+    int n = 0, same = 0; char nm[256]; strlcpy(nm, cl_kid_name(low), sizeof nm);
+    cl_front_low = low; cl_synth(0x15, 2, low); cl_poke(); usleep(500000);
+    while (n++ < 80 && same < 10) { usleep(100000); same = strcmp(cl_curapp(), nm) ? 0 : same + 1; }
+    cl_calm(6);
+    if (!cl_is_child(low) && !cl_kid(low)) return;
+    cl_killed = low; cl_kill_start = cl_now(); cl_enqueue_req(1, low, ""); cl_synth(0x15, 0x10, low); cl_poke();   /* handled in TBE's own event loop, not on this thread */
+}
+static void cl_event_record(const char *hex);
 static void *cl_launch_thread(void *arg)
 {
     const char *fifo = cl_fifo_path();
-    cl_as_user(); unlink(fifo); mkfifo(fifo, 0600); cl_as_root();
+    cl_as_user(); unlink(cl_asleep_path()); unlink(fifo); mkfifo(fifo, 0600); cl_as_root();
     fprintf(stderr, "[classicus] launch requests: %s\n", fifo);
     for (;;) {
         char line[1100]; FILE *f; cl_as_user(); f = fopen(fifo, "r"); cl_as_root();
@@ -765,23 +1094,35 @@ static void *cl_launch_thread(void *arg)
             if (line[0] == '!') {   /* commands */
                 /* the others read and write this (root) process's memory: only if root said so in shim.conf */
                 if (strcmp(line, "!quitapps") && strncmp(line, "!quit ", 6) && strncmp(line, "!kill ", 6) && strncmp(line, "!front ", 7) && strncmp(line, "!hide ", 6) && strncmp(line, "!show ", 6) && strncmp(line, "!openwith ", 10)
-                    && strncmp(line, "!aerelay ", 9) && strcmp(line, "!finder on") && strcmp(line, "!finder off") && strcmp(line, "!finderwin") && strcmp(line, "!finderdock")) { const char *dbg = cfg_get("CLASSICUS_DEBUG_COMMANDS"); if (!dbg || dbg[0] != '1') { fprintf(stderr, "[classicus] \"%.20s\": debugging commands are off\n", line); continue; } }
+                    && strncmp(line, "!aerelay ", 9) && strcmp(line, "!finder on") && strcmp(line, "!finder off") && strncmp(line, "!colors ", 8) && strcmp(line, "!finderwin") && strcmp(line, "!finderdock") && strncmp(line, "!event ", 7) && strncmp(line, "!rebuild ", 9)) { const char *dbg = cfg_get("CLASSICUS_DEBUG_COMMANDS"); if (!dbg || dbg[0] != '1') { fprintf(stderr, "[classicus] \"%.20s\": debugging commands are off\n", line); continue; } }
                 int x, y, w, hh; unsigned int col;
                 if (!strcmp(line, "!quitapps")) {   /* ask every Mac OS 9 application to quit (they may ask to save) */
                     int i; for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) != 'FNDR') cl_quit_kid(i);     /* not the Finder: it has nothing to save, and ending it by force can stop all of Mac OS 9 */
                     continue;
                 }
-                if (!strcmp(line, "!finder on")) { cl_finder_start(); TBE_DoServiceRequests(); continue; }   /* the pane's checkbox */
-                if (!strcmp(line, "!finder off")) { int i; for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) == 'FNDR') cl_quit_kid(i); continue; }
+                if (!strcmp(line, "!finder on")) { cl_finder_toggle(1); continue; }   /* the pane's checkbox */
+                if (!strcmp(line, "!finder off")) {   /* it can only be ended by force, and that can stop Mac OS 9: not while something else is open. Then it is hidden, and gone when Classic starts the next time */
+                    int i, others = 0; for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) != 'FNDR' && cl_app_type(cl_kid_type(i))) others++;
+                    for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) == 'FNDR') { if (!others) cl_quit_kid(i); else { fprintf(stderr, "[classicus] %d other(s) open: the Mac OS 9 Finder is hidden, not ended\n", others); cl_enqueue_req(2, cl_kid_low(i), ""); cl_poke(); } }
+                    if (!others) cl_finder_toggle(0); continue; }
+                if (!strncmp(line, "!colors ", 8)) { cl_colors(atoi(line + 8)); continue; }    /* chosen in Classicus: bits per pixel */
                 if (!strcmp(line, "!finderwin")) { cl_finder_window(0); continue; }    /* "Open Mac OS 9 Finder Window" */
                 if (!strcmp(line, "!finderdock")) { cl_finder_window(1); continue; }   /* its Dock icon was clicked */
+                if (!strncmp(line, "!rebuild ", 9)) {      /* the pane's Rebuild Desktop, on Intel */
+                    FSRef r3; FSCatalogInfo c3; static DTPBRec dp3; if (FSPathMakeRef((const UInt8 *)line + 9, &r3, 0) || FSGetCatalogInfo(&r3, kFSCatInfoVolume, &c3, 0, 0, 0)) continue;
+                    memset(&dp3, 0, sizeof dp3); dp3.ioVRefNum = c3.volume; fprintf(stderr, "[classicus] rebuild the desktop of %s: %d\n", line + 9, PBDTRebuildAsync(&dp3)); continue; }
+                if (!strncmp(line, "!event ", 7)) { cl_event_record(line + 7); continue; }     /* a click or key in the startup window (Classic Startup) */
                 if (!strncmp(line, "!kill ", 6)) {   /* Force Quit of its Dock icon: as on 10.4, Mac OS 9 ends the application */
                     UInt32 low = strtoul(line + 6, 0, 16);
-                    if (cl_is_child(low)) { cl_enqueue_req(1, low, ""); cl_synth(0x15, 0x10, low); cl_poke(); }   /* handled in TBE's own event loop, not on this thread */
+                    if (cl_is_child(low) && (low != cl_killed || cl_now() - cl_kill_start > 16)) {
+                        { double t = cl_now() + 25; while (cl_now() < t && (cl_out_id || cl_now() - cl_child_start < 3 || cl_now() - cl_done_at < 3)) usleep(200000); }     /* one that is still starting would stay half-started */
+                        if (low != cl_killed) cl_settle();
+                        if (!cl_is_child(low)) continue;
+                        cl_end_front(low); }
                     continue;
                 }
                 if (!strncmp(line, "!quit ", 6)) {   /* ask one Mac OS 9 application to quit (Dock icon's Quit) */
-                    { UInt32 q = (UInt32)strtoul(line + 6, 0, 16); int i, f = 0; for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) == 'FNDR' && cl_kid_low(i) == q) { cl_quit_kid(i); f = 1; } if (!f) cl_quit_child(q); }
+                    { UInt32 q = (UInt32)strtoul(line + 6, 0, 16); int i, f = 0; for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) == 'FNDR' && cl_kid_low(i) == q) { cl_quit_kid(i); f = 1; } if (!f) { double t = cl_now() + 5; while (cl_now() - cl_child_start < 4 && cl_now() < t) usleep(100000); cl_quit_child(q); } }
                     continue;
                 }
                 if (!strncmp(line, "!find ", 6)) { /* look for a string in Mac OS 9's memory */
@@ -838,7 +1179,7 @@ static void *cl_launch_thread(void *arg)
                 }
                 if (!strncmp(line, "!openwith ", 10)) {   /* "!openwith <app path>\t<document path>" */
                     char *tab = strchr(line + 10, '\t');
-                    if (tab) { *tab = 0; cl_open_with(line + 10, tab + 1); }
+                    if (tab) { *tab = 0; cl_wait_started(); cl_open_with(line + 10, tab + 1); }
                     continue;
                 }
                 if (!strncmp(line, "!hide ", 6) || !strncmp(line, "!show ", 6)) {   /* hide or show one Mac OS 9 application */
@@ -880,6 +1221,7 @@ static void *cl_launch_thread(void *arg)
                 continue;
             }
             fprintf(stderr, "[classicus] launch request \"%s\"\n", line);
+            cl_wait_started(); cl_settle();
             if (!cl_is_application(line) && cl_open_document(line) != fnfErr) continue;
             cl_enqueue(line);
             TBE_DoServiceRequests();
@@ -893,17 +1235,22 @@ static int cl_in_finder(void)
 /* ask an application to quit. The Finder would quit all the others and Classic too, so it is ended like by Force Quit (it has nothing to save) */
 static void cl_quit_kid(int i)
 {
+    { double t = cl_now() + 5; while (cl_now() - cl_child_start < 4 && cl_now() < t) usleep(100000); }     /* one that has just been opened wouldn't hear it */
+    if (!cl_kids_used(i)) return;
     if (cl_kid_type(i) != 'FNDR') { cl_send_simple_ae(cl_kid_at(i), kCoreEventClass, kAEQuitApplication); return; }
-    cl_enqueue_req(1, cl_kid_low(i), ""); cl_synth(0x15, 0x10, cl_kid_low(i)); cl_poke();
+    if (cl_tiger()) { ProcessSerialNumber p = { 0, 0 }; p.lowLongOfPSN = cl_kid_low(i); fprintf(stderr, "[classicus] ending the Mac OS 9 Finder: %ld\n", (long)KillProcess(&p)); return; }
+    { UInt32 low = cl_kid_low(i); while (cl_now() - cl_child_start < 5) usleep(200000);     /* while something opens, Mac OS 9 would crash */
+      cl_settle(); if (cl_kid_low(i) != low) return; }
+    cl_end_front(cl_kid_low(i));
 }
 /* start the System Folder's Finder beside Classic Support (unless it runs) */
 static void cl_finder_start(void)
 {
     char p[1024]; int i;
-    for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) == 'FNDR') return;
+    for (i = 0; i < 256; i++) if (cl_kids_used(i) && cl_kid_type(i) == 'FNDR') { cl_enqueue_req(3, cl_kid_low(i), ""); cl_poke(); return; }     /* it may have been hidden */
     classic_sysfolder_path(p, sizeof p - 8); strcat(p, "/Finder");
     if (access(p, F_OK)) { fprintf(stderr, "[classicus] no Finder at %s\n", p); return; }
-    fprintf(stderr, "[classicus] starting the Mac OS 9 Finder\n"); cl_enqueue(p);
+    fprintf(stderr, "[classicus] starting the Mac OS 9 Finder\n"); cl_finder_port_name(); cl_enqueue(p);
 }
 static void classicus_start_launcher(void)
 {
@@ -926,9 +1273,11 @@ static ProcessSerialNumber cl_self;                           /* TBE's own PSN *
 static struct cl_child *cl_kid(UInt32 low);
 static int cl_is_fake(const ProcessSerialNumber *p)
 {
+    if (cl_tiger()) return 0;     /* they are real there */
     return p && (unsigned long)p > 0x1000 && cl_kid(p->lowLongOfPSN) != 0 && p->highLongOfPSN == 0 && (p->lowLongOfPSN & 0xffff) == 1 && (p->lowLongOfPSN >> 16) >= 0x40 && (p->lowLongOfPSN >> 16) <= 0x1fe && !((p->lowLongOfPSN >> 16) & 1);
 }
 static struct cl_child *cl_kid(UInt32 low) { struct cl_child *k = &cl_kids[((low >> 16) >> 1) & 0xff]; return (k->used && k->low == low) ? k : 0; }
+static const char *cl_kid_name(UInt32 low) { struct cl_child *k = cl_kid(low); return k ? k->name : ""; }
 static struct cl_child *cl_kid_by_type(OSType type) { int i; for (i = 0; i < 256; i++) if (cl_kids[i].used && cl_kids[i].type == type && !(type == 'FNDR' && cl_kids[i].creator != 'bbox')) return &cl_kids[i]; return 0; }
 /* Find the Mac OS 9 application for a creator code: the desktop database first, then a scan of the usual folders. */
 static int cl_find_app_scan(const char *dir, OSType creator, char *out, size_t outlen, int depth)
@@ -956,6 +1305,19 @@ static int cl_find_app(OSType creator, char *out, size_t outlen)
     dirs[n++] = a9; if (strcmp(a9, "/Applications (Mac OS 9)")) dirs[n++] = "/Applications (Mac OS 9)";
     dirs[n++] = sys; dirs[n++] = "/Applications"; dirs[n] = 0;
     for (i = 0; dirs[i]; i++) if (cl_find_app_scan(dirs[i], creator, out, outlen, dirs[i + 1] ? 3 : 1)) return 1;
+    /* somewhere else: ask the desktop databases of the disks, as the Finder did */
+    for (i = 1; ; i++) {
+        FSVolumeRefNum v; OSErr e = FSGetVolumeInfo(0, i, &v, kFSVolInfoNone, NULL, NULL, NULL); DTPBRec dt; Str63 nm; int k; short ref;
+        if (e == nsvErr) break; if (e) { if (i > 200) break; continue; }
+        memset(&dt, 0, sizeof dt); dt.ioVRefNum = v; if (PBDTGetPath(&dt)) continue; ref = dt.ioDTRefNum;
+        for (k = 0; k < 20; k++) {
+            FSRefParam pb; FSRef r; FSCatalogInfo ci; FileInfo *fi = (FileInfo *)ci.finderInfo;
+            memset(&dt, 0, sizeof dt); nm[0] = 0; dt.ioNamePtr = nm; dt.ioDTRefNum = ref; dt.ioIndex = k; dt.ioFileCreator = creator; if (PBDTGetAPPLSync(&dt)) break;
+            memset(&pb, 0, sizeof pb); pb.ioNamePtr = nm; pb.ioVRefNum = v; ((HParamBlockRec *)&pb)->fileParam.ioDirID = dt.ioAPPLParID; pb.newRef = &r;
+            if (PBMakeFSRefSync(&pb) || FSGetCatalogInfo(&r, kFSCatInfoFinderInfo, &ci, NULL, NULL, NULL) || fi->fileCreator != creator || (fi->fileType != 'APPL' && fi->fileType != 'APPC' && fi->fileType != 'APPD')) continue;
+            if (!FSRefMakePath(&r, (UInt8 *)out, outlen) && !strstr(out, "/.Trash")) return 1;
+        }
+    }
     return 0;
 }
 static struct cl_child *cl_kid_by_creator(OSType creator) { int i; for (i = 0; i < 256; i++) if (cl_kids[i].used && cl_kids[i].creator == creator && cl_app_type(cl_kids[i].type)) return &cl_kids[i]; return 0; }
@@ -966,6 +1328,30 @@ static struct cl_child *cl_kid_by_creator(OSType creator) { int i; for (i = 0; i
 static SInt32 cl_noans[64]; static int cl_noans_n;
 static void cl_expect_no_answer(const AppleEvent *ae)
 { SInt32 id = 0; DescType t; Size z; if (!AEGetAttributePtr(ae, keyReturnIDAttr, typeSInt32, &t, &id, sizeof id, &z)) cl_noans[cl_noans_n++ & 63] = id; }
+/* The answer to an event of cl_ae_relay. 10.6 doesn't match an answer from Mac OS 9 with the call that waits for it, so take
+   it on its way out. */
+static struct { volatile int waiting; SInt32 id; AppleEvent answer; } cl_relay; static pthread_mutex_t cl_relaym = PTHREAD_MUTEX_INITIALIZER;
+static int cl_relay_answer(const AppleEvent *ae)
+{
+    AEEventClass c = 0; AEEventID e = 0; SInt32 id = 0; DescType t; Size z; int ok = 0;
+    if (cl_relay.waiting != 1) return 0;
+    if (AEGetAttributePtr(ae, keyEventClassAttr, typeType, &t, &c, sizeof c, &z) || AEGetAttributePtr(ae, keyEventIDAttr, typeType, &t, &e, sizeof e, &z)) return 0;
+    if (c != kCoreEventClass || e != kAEAnswer || AEGetAttributePtr(ae, keyReturnIDAttr, typeSInt32, &t, &id, sizeof id, &z)) return 0;
+    pthread_mutex_lock(&cl_relaym);
+    if (cl_relay.waiting == 1 && (SInt16)id == (SInt16)cl_relay.id && !AEDuplicateDesc(ae, &cl_relay.answer)) { cl_relay.waiting = 2; ok = 1; }
+    pthread_mutex_unlock(&cl_relaym);
+    return ok;
+}
+static OSStatus cl_relay_send(AppleEvent *ae, AppleEvent *reply)
+{
+    OSStatus e; DescType t; Size z; int i, got;
+    e = AEGetAttributePtr(ae, keyReturnIDAttr, typeSInt32, &t, &cl_relay.id, sizeof cl_relay.id, &z); if (e) return e;
+    cl_relay.waiting = 1;
+    e = AESendMessage(ae, NULL, kAEQueueReply, kAEDefaultTimeout);
+    for (i = 0; !e && i < 100 && cl_relay.waiting == 1; i++) usleep(50000);
+    pthread_mutex_lock(&cl_relaym); got = cl_relay.waiting == 2; if (got) *reply = cl_relay.answer; cl_relay.waiting = 0; pthread_mutex_unlock(&cl_relaym);
+    return e ? e : got ? noErr : errAETimeout;
+}
 static int cl_unwanted_answer(const AppleEvent *ae)
 {
     AEEventClass c = 0; AEEventID e = 0; SInt32 id = 0; DescType t; Size z; int i;
@@ -974,11 +1360,16 @@ static int cl_unwanted_answer(const AppleEvent *ae)
     for (i = 0; i < 64 && i < cl_noans_n; i++) if ((SInt16)cl_noans[i] == (SInt16)id) return 1;
     return 0;
 }
+static OSStatus cl_kid_address(struct cl_child *k, mach_port_t port, AEDesc *target)     /* its Apple Event port, or, where 10.4 knows it, its number */
+{
+    ProcessSerialNumber p = { 0, 0 }; if (!cl_tiger()) return AECreateDesc(typeMachPort, &port, sizeof port, target);
+    p.lowLongOfPSN = k->low; return AECreateDesc(typeProcessSerialNumber, &p, sizeof p, target);
+}
 static OSStatus cl_send_simple_ae(struct cl_child *k, AEEventClass cls, AEEventID id)
 {
     AEDesc target = {typeNull, 0}; AppleEvent ae = {typeNull, 0}; OSStatus err; mach_port_t port;
     if (!k || !(port = k->aeport)) return procNotFound;
-    err = AECreateDesc(typeMachPort, &port, sizeof port, &target);
+    err = cl_kid_address(k, port, &target);
     if (!err) err = AECreateAppleEvent(cls, id, &target, kAutoGenerateReturnID, kAnyTransactionID, &ae);
     if (!err) cl_expect_no_answer(&ae);
     if (!err) err = AESendMessage(&ae, NULL, kAENoReply | kAECanInteract | kAECanSwitchLayer, kAEDefaultTimeout);
@@ -986,38 +1377,70 @@ static OSStatus cl_send_simple_ae(struct cl_child *k, AEEventClass cls, AEEventI
     AEDisposeDesc(&ae); AEDisposeDesc(&target);
     return err;
 }
-static OSStatus cl_send_odoc(struct cl_child *k, const char *path)
+static OSStatus cl_make_odoc(const AEDesc *target, const char *path, AppleEvent *ae)
 {
-    FSRef ref; AliasHandle al = 0; AEDesc target = {typeNull, 0}, list = {typeNull, 0}; AppleEvent ae = {typeNull, 0};
-    OSStatus err; mach_port_t port = k->aeport;
-    if (!port) return procNotFound;
+    FSRef ref; AliasHandle al = 0; AEDesc list = {typeNull, 0}; OSStatus err;
     if ((err = FSPathMakeRef((const UInt8 *)path, &ref, NULL))) return err;
     if ((err = FSNewAlias(NULL, &ref, &al))) return err;
-    err = AECreateDesc(typeMachPort, &port, sizeof port, &target);
-    if (!err) err = AECreateAppleEvent(kCoreEventClass, kAEOpenDocuments, &target, kAutoGenerateReturnID, kAnyTransactionID, &ae);
+    err = AECreateAppleEvent(kCoreEventClass, kAEOpenDocuments, target, kAutoGenerateReturnID, kAnyTransactionID, ae);
     if (!err) err = AECreateList(NULL, 0, false, &list);
     if (!err) { HLock((Handle)al); err = AEPutPtr(&list, 1, typeAlias, *al, GetHandleSize((Handle)al)); HUnlock((Handle)al); }
-    if (!err) err = AEPutParamDesc(&ae, keyDirectObject, &list);
+    if (!err) err = AEPutParamDesc(ae, keyDirectObject, &list);
+    AEDisposeDesc(&list); DisposeHandle((Handle)al);
+    return err;
+}
+static OSStatus cl_send_odoc(struct cl_child *k, const char *path)
+{
+    AEDesc target = {typeNull, 0}; AppleEvent ae = {typeNull, 0}; OSStatus err; mach_port_t port = k->aeport;
+    if (!port) return procNotFound;
+    err = cl_kid_address(k, port, &target);
+    if (!err) err = cl_make_odoc(&target, path, &ae);
     if (!err) cl_expect_no_answer(&ae);
     if (!err) err = AESendMessage(&ae, NULL, kAENoReply | kAECanInteract | kAECanSwitchLayer, kAEDefaultTimeout);
     fprintf(stderr, "[classicus] odoc \"%s\" -> %s (port 0x%x): %ld\n", path, k->name, port, (long)err);
-    AEDisposeDesc(&ae); AEDisposeDesc(&list); AEDisposeDesc(&target); DisposeHandle((Handle)al);
+    AEDisposeDesc(&ae); AEDisposeDesc(&target);
     return err;
 }
 static void cl_enqueue(const char *path);
 typedef long (*bal_do_service_fn2)(void);
+/* Launch an application with a document. On 10.4 the window server gives TBE the event the application is launched with when
+   TBE registers the new process: its type, a buffer (vm_allocate'd, TBE frees it) with the flattened event, and the size.
+   Mac OS 9 makes the launch parameters from it: the only thing that applications from before System 7 look at, and others
+   get just the 'odoc', without the 'oapp' that makes an empty window. */
+static struct { volatile int state; OSType creator; vm_address_t buf; Size size; } cl_doc;     /* state 1: waiting for the application, 2: given to it */
+static int cl_take_doc(OSType creator, UInt32 *type, UInt32 *buf, UInt32 *size)
+{
+    if (cl_doc.state != 1 || cl_doc.creator != creator) return 0;
+    *type = typeAppleEvent; *buf = cl_doc.buf; *size = cl_doc.size; cl_doc.state = 2; return 1;
+}
+static OSStatus cl_launch_with(const char *app, OSType cr, const char *doc)
+{
+    AEDesc target = {typeNull, 0}; AppleEvent ae = {typeNull, 0}; struct cl_child *k = 0; int i, given; OSStatus e;
+    cl_doc.creator = cr; cl_doc.buf = 0;
+    e = AECreateDesc(typeApplSignature, &cr, sizeof cr, &target);
+    if (!e) e = cl_make_odoc(&target, doc, &ae);
+    if (!e) { cl_doc.size = AESizeOfFlattenedDesc(&ae); if (vm_allocate(mach_task_self(), &cl_doc.buf, cl_doc.size, TRUE)) e = memFullErr; }
+    if (!e) e = AEFlattenDesc(&ae, (Ptr)cl_doc.buf, cl_doc.size, NULL);
+    if (!e) cl_doc.state = 1; else fprintf(stderr, "[classicus] no launch event for \"%s\": %ld\n", doc, (long)e);
+    AEDisposeDesc(&ae); AEDisposeDesc(&target);
+    cl_enqueue(app); ((bal_do_service_fn2)0x5e04e228)();
+    for (i = 0; i < 300 && !((k = cl_kid_by_creator(cr)) && k->aeport); i++) usleep(100000);
+    given = cl_doc.state == 2; cl_doc.state = 0;
+    if (!given && cl_doc.buf) vm_deallocate(mach_task_self(), cl_doc.buf, cl_doc.size);
+    if (!k || !k->aeport) return procNotFound;
+    if (given) return noErr;
+    sleep(2); return cl_send_odoc(k, doc);
+}
 /* Open a document: launch its creator application in Classic if needed, then send it 'odoc'. */
 static OSStatus cl_open_document(const char *path)
 {
-    FSRef ref; FSCatalogInfo ci; FileInfo *fi = (FileInfo *)ci.finderInfo; char app[1024]; struct cl_child *k; int i;
+    FSRef ref; FSCatalogInfo ci; FileInfo *fi = (FileInfo *)ci.finderInfo; char app[1024], dir[1024], *q; struct cl_child *k;
     if (FSPathMakeRef((const UInt8 *)path, &ref, NULL) || FSGetCatalogInfo(&ref, kFSCatInfoFinderInfo, &ci, NULL, NULL, NULL)) return fnfErr;
     if (!(k = cl_kid_by_creator(fi->fileCreator))) {
-        if (!cl_find_app(fi->fileCreator, app, sizeof app)) { fprintf(stderr, "[classicus] no Mac OS 9 application for creator '%.4s' of \"%s\"\n", (char *)&fi->fileCreator, path); return afpItemNotFound; }
+        strlcpy(dir, path, sizeof dir); if ((q = strrchr(dir, '/')) && q != dir) *q = 0;      /* games often have it next to their files */
+        if (!cl_find_app_scan(dir, fi->fileCreator, app, sizeof app, 0) && !cl_find_app(fi->fileCreator, app, sizeof app)) { fprintf(stderr, "[classicus] no Mac OS 9 application for creator '%.4s' of \"%s\"\n", (char *)&fi->fileCreator, path); return afpItemNotFound; }
         fprintf(stderr, "[classicus] opening \"%s\" with \"%s\"\n", path, app);
-        cl_enqueue(app); ((bal_do_service_fn2)0x5e04e228)();
-        for (i = 0; i < 300 && !((k = cl_kid_by_creator(fi->fileCreator)) && k->aeport); i++) usleep(100000);
-        if (!k || !k->aeport) return procNotFound;
-        sleep(2);   /* let it finish starting up (it gets 'oapp' first) */
+        return cl_launch_with(app, fi->fileCreator, path);
     }
     return cl_send_odoc(k, path);
 }
@@ -1037,7 +1460,7 @@ static void cl_ae_relay(const char *req, const char *rep, UInt32 low)
         err = AECreateDesc(typeMachPort, &port, sizeof port, &target);
         if (!err) err = AECreateAppleEvent(cls, eid, &target, kAutoGenerateReturnID, kAnyTransactionID, &ae);
         if (!err && !AECountItems(&in, &n)) for (i = 1; i <= n; i++) { AEKeyword kw; AEDesc d; if (!AEGetNthDesc(&in, i, typeWildCard, &kw, &d)) { AEPutParamDesc(&ae, kw, &d); AEDisposeDesc(&d); } }
-        if (!err) err = AESendMessage(&ae, &reply, kAEWaitReply, 300);   /* 5 s */
+        if (!err) { SInt32 v = 0; Gestalt(gestaltSystemVersion, &v); err = v >= 0x1060 || cl_rosetta() ? cl_relay_send(&ae, &reply) : AESendMessage(&ae, &reply, kAEWaitReply, 300); }   /* 5 s */
     }
     fprintf(stderr, "[classicus] AE relay '%.4s'/'%.4s' -> %s: %ld\n", (char *)&cls, (char *)&eid, k ? k->name : "?", (long)err);
     snprintf(tmp, sizeof tmp, "%s.tmp", rep);
@@ -1059,10 +1482,7 @@ static OSStatus cl_open_with(const char *app, const char *doc)
     if (!k) k = cl_kid_by_creator(cr);
     if (!k) {
         fprintf(stderr, "[classicus] opening \"%s\" with \"%s\" (Open With)\n", doc, app);
-        cl_enqueue(app); ((bal_do_service_fn2)0x5e04e228)();
-        for (i = 0; i < 300 && !((k = cl_kid_by_creator(cr)) && k->aeport); i++) usleep(100000);
-        if (!k || !k->aeport) return procNotFound;
-        sleep(2);
+        return cl_launch_with(app, cr, doc);
     }
     return cl_send_odoc(k, doc);
 }
@@ -1087,6 +1507,61 @@ static void cl_child_path(struct cl_child *k, char *path, size_t n)
     if ((k->type == 'FNDR' && k->creator == 'bbox')) { static char sys[1024]; if (!sys[0]) classic_sysfolder_path(sys, sizeof sys); snprintf(path, n, "%s/Classic Support", sys); }
     else if (k->path[0] == '/') snprintf(path, n, "%s", k->path); else snprintf(path, n, "/%s", k->name);
 }
+/* Mac OS 9 opens a port for the Apple Events of each process, Mac OS X's too, and names it after the process's file and creator. The Finder
+   of Mac OS X got "Finder" and MACS first, so the Mac OS 9 Finder had no port and scripts couldn't talk to it. So Mac OS 9 gets to know
+   Mac OS X's Finder (LaunchExtProcess, which asks for a name of 64 bytes) with another creator. Whoever asks later hears its real one, or,
+   while the Mac OS 9 Finder is on, another name and creator: then "Finder" is the Mac OS 9 Finder. */
+static int cl_finder9 = -1; static volatile int cl_finder_new;
+static void cl_host_finder_info(UInt32 *w)
+{
+    char *q;
+    if (cl_finder9 < 0) cl_finder9 = cl_real_finder();
+    if (w[13] == 64) { w[8] = 'MACX'; cl_finder_new = 1; return; }
+    if (!cl_finder9) return;
+    w[8] = 'MACX'; if (w[14] && w[13] >= 16) strcpy((char *)w[14], "Mac OS X Finder");
+    if (w[17] && w[16] >= w[18] && (q = strstr((char *)w[17], "/Contents/"))) { *q = 0; w[18] = strlen((char *)w[17]) + 1; }     /* its file: Finder.app, not Finder */
+}
+/* 64 KB of Mac OS 9's memory and a little more, for a search. Only pages in use: looking at the others would take memory for them. */
+static long cl_look(unsigned long a, char *buf)
+{
+    char in[18]; int i, any = 0;
+    memset(in, 0, sizeof in); if (mincore((caddr_t)a, 65536 + 4096, in)) { memset(in, 0, sizeof in); if (mincore((caddr_t)a, 65536, in)) return 0; }
+    for (i = 0; i < 17; i++) { vm_size_t got = 0, n = i < 16 ? 4096 : 64;
+        if (!(in[i] & 1) || vm_read_overwrite(mach_task_self(), a + 4096 * i, n, (vm_address_t)buf + 4096 * i, &got) != KERN_SUCCESS) memset(buf + 4096 * i, 0, n); else any = 1; }
+    return any ? 65536 + 64 : 0;
+}
+/* Mac OS 9's Process Manager calls the Finder's port "Classic Finder" when it runs in Classic, and AppleScript looks for "Finder". The
+   name is in the Process Manager's data. */
+static void cl_finder_port_name(void)
+{
+    static const char was[] = "\016Classic Finder\000\006Finder"; static char buf[65536 + 64]; static int done; unsigned long a; int n = 0;
+    if (done) return;
+    for (a = 0x10000; a < 0x10000000 && !n; a += 65536) { long got = cl_look(a, buf); char *p = buf, *e;
+        if (!got) continue;
+        for (e = buf + got - (long)sizeof was; p < e && (p = memchr(p, 14, e - p)); p++) if (!memcmp(p, was, sizeof was - 1)) { char *q = (char *)a + (p - buf);
+            vm_protect(mach_task_self(), (vm_address_t)q & ~4095UL, 8192, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY); memcpy(q, "\006Finder\000", 8); n++; } }
+    if (n) done = 1;
+    fprintf(stderr, "[classicus] the Mac OS 9 Finder's port is called Finder (%d)\n", n);
+}
+/* the creator in Mac OS 9's own record of Mac OS X's Finder: at +4 type, +8 creator, +24 process serial number */
+static void cl_finder_creator(void)
+{
+    static char buf[65536 + 64]; unsigned long a; OSType now = cl_finder9 > 0 ? 'MACX' : 'MACS', type = 'FNDR'; int n = 0;
+    for (a = 0x10000; a < 0x40000000; a += 65536) { long got = cl_look(a, buf); char *p = buf, *e;
+        if (!got) continue;
+        for (e = buf + got - 0x28; p < e && (p = memchr(p, 'F', e - p)); p++) { UInt32 c, hi, lo;
+            if (memcmp(p, &type, 4)) continue;
+            memcpy(&c, p + 4, 4); memcpy(&hi, p + 0x20, 4); memcpy(&lo, p + 0x24, 4);
+            if ((c == 'MACX' || c == 'MACS') && !hi && cl_m2h(lo) != lo && !cl_kid(lo)) { *(volatile UInt32 *)(a + (p - buf) + 4) = now; n++; } } }
+    fprintf(stderr, "[classicus] Mac OS X's Finder is %.4s in Mac OS 9 (%d)\n", (char *)&now, n);
+}
+/* the setting changed while Classic runs */
+static void *cl_finder_switch(void *on)
+{
+    cl_finder9 = on != 0; cl_finder_creator();
+    if (on) { cl_finder_start(); TBE_DoServiceRequests(); }
+    return 0;
+}
 /* CPSPBGetProcessInfo(PSN *, info block, flags, ...): Mac OS 9's Process Manager asks the host about a process -
    e.g. when the Apple menu opens a desk accessory. Our child PSNs are fake (10.5 has no CPS children): answer for
    them with TBE's own process, patched with the child's type, creator and PSN. */
@@ -1108,10 +1583,12 @@ static long cl_CPSPBGetProcessInfo(long a,long b,long c,long d,long e,long f,lon
                give up on Apple menu items; 10.4 gives the Mac OS 9 path of the Classic process. */
             { char path[300]; size_t L; cl_child_path(k, path, sizeof path); L = strlen(path) + 1; w[18] = L;
               if (w[17] && w[16] >= L) memcpy((void *)w[17], path, L); } } }
-    else if (cl_in_finder()) {   /* it quits every process it knows when it quits, restarts or shuts down: show it none of Mac OS X's */
+    else if (cl_in_finder() && !(cl_tiger() && cl_kid(p.lowLongOfPSN))) {   /* it quits every process it knows when it quits, restarts or shuts down: show it none of Mac OS X's */
         static int nf; if (nf++ < 6) fprintf(stderr, "[classicus] CPSPBGetProcessInfo(%lx) for the Finder: no such process\n", a ? (unsigned long)((ProcessSerialNumber *)a)->lowLongOfPSN : 0);
         r = procNotFound; }
-    else { CL_PSN_IN(a) r = CPSPBGetProcessInfo(a,b,c,d,e,f,g,h); if (!r && b) ((UInt32 *)b)[2] = cl_h2m(((UInt32 *)b)[2]); }
+    else { CL_PSN_IN(a) r = CPSPBGetProcessInfo(a,b,c,d,e,f,g,h); if (!r && b) ((UInt32 *)b)[2] = cl_h2m(((UInt32 *)b)[2]);
+        if (!r && b && ((UInt32 *)b)[7] == 'FNDR' && ((UInt32 *)b)[8] == 'MACS') cl_host_finder_info((UInt32 *)b);
+        if (cfg_get("CLASSICUS_NAMELOG") && !r && b) fprintf(stderr, "[name] PB %s: %lx %.8s %s %s\n", cl_curapp(), a ? (unsigned long)((ProcessSerialNumber *)a)->lowLongOfPSN : 0, (char *)b + 28, ((UInt32 *)b)[13] ? (char *)((UInt32 *)b)[14] : "-", ((UInt32 *)b)[17] ? (char *)((UInt32 *)b)[17] : "-"); }
     if (cps_on(&n) || r) {
         fprintf(stderr, "[cps] <%s> CPSPBGetProcessInfo(psn %lx.%lx%s, %lx, %lx, %lx) = %ld\n", cl_curapp(), (unsigned long)p.highLongOfPSN, (unsigned long)p.lowLongOfPSN, k ? " fake" : "", b, c, d, r);
         if (b) dump_mem("CPSPBGetProcessInfo block", b, 0x60);
@@ -1172,18 +1649,21 @@ static long cl_CPSProcessInformationCopyDictionary(long a,long b,long c,long d,l
     return r;
 }
 DYLD_INTERPOSE(cl_CPSProcessInformationCopyDictionary, CPSProcessInformationCopyDictionary)
-static void cl_quit_child(UInt32 low) { struct cl_child *k = cl_kid(low); if (k && cl_app_type(k->type)) cl_send_simple_ae(k, kCoreEventClass, kAEQuitApplication); }
+static void cl_quit_child(UInt32 low) { struct cl_child *k = cl_kid(low); int i;
+    if (k && cl_app_type(k->type)) for (i = 0; i < 6 && cl_kid(low) == k && cl_send_simple_ae(k, kCoreEventClass, kAEQuitApplication) == procNotFound; i++) sleep(1);     /* it has only just started */
+}
 static UInt32 cl_add_kid(OSType type, OSType creator, const char *path, UInt32 plen)
 {
     static UInt32 next = 0x40; UInt32 low; /* even slots only: TBE reserves even ID slots (state 0xff) for PSNs */ struct cl_child *k; const char *b; int i;
     pthread_mutex_lock(&cl_km);
-    for (i = 0; i < 96; i++) { low = (next << 16) | 1; next += 2; if (next > 0xfe) next = 0x40; if (!cl_kids[((low >> 16) >> 1) & 0xff].used) break; }
+    for (i = 0; i < 96; i++) { low = (next << 16) | 1; next += 2; if (next > 0xfe) next = 0x40; if (cl_host_104()) { ProcessSerialNumber p = { 0, 0 }; pid_t pid = 0; p.lowLongOfPSN = low; if (GetProcessPID(&p, &pid) == noErr && pid > 0) continue; } if (!cl_kids[((low >> 16) >> 1) & 0xff].used) break; }
+    if (cl_native_low) low = cl_native_low;
     k = &cl_kids[((low >> 16) >> 1) & 0xff]; memset(k, 0, sizeof *k);
     k->used = 1; k->low = low; k->type = type; k->creator = creator;
-    if (type == 'FNDR' && creator != 'bbox') cl_finder_ran = 1;
+    if (type == 'FNDR' && creator != 'bbox') { cl_finder_ran = 1; cl_finder_born = cl_now(); }
     if (path) { if (plen >= sizeof k->path) plen = sizeof k->path - 1; memcpy(k->path, path, plen); k->path[plen] = 0; }
     b = strrchr(k->path, '/'); strlcpy(k->name, b ? b + 1 : k->path, sizeof k->name);
-    if (cl_app_type(type) && creator != 'bbox') cl_last_app_low = low;
+    if (cl_app_type(type) && creator != 'bbox') { cl_last_app_low = low; if (cl_out_id) cl_front_low = low; }     /* opened from Mac OS X: it comes to the front */
     pthread_mutex_unlock(&cl_km);
     cl_write_apps_file();
     return low;
@@ -1197,14 +1677,17 @@ static UInt32 cl_add_kid(OSType type, OSType creator, const char *path, UInt32 p
 #define CL_POKE_ID 0x434c4153
 #define CL_SQ_MASK 127
 static unsigned char cl_sq[CL_SQ_MASK + 1][0xac]; static int cl_sq_h, cl_sq_t; static pthread_mutex_t cl_sqm = PTHREAD_MUTEX_INITIALIZER;
-static volatile int cl_poke_pending;
+static volatile int cl_poke_pending; static void cl_poke(void);
 static mach_port_t cl_evt_port; static unsigned char cl_last_rec[0xac]; static int cl_have_last;
 static int cl_front_on_tbe = -1; static ProcessSerialNumber cl_last_host;
 static int cl_synth_on(void) { static int v = -1; if (v < 0) { const char *s = cfg_get("CLASSICUS_SYNTH"); v = s ? atoi(s) : 1; } return v; }
+static volatile int cl_after_quit;     /* a Mac OS X application has quit: steps until Mac OS 9 is told again which of its own is in front */
 static void cl_synth(UInt32 type, UInt16 sub, UInt32 psnlow)
 {
+    if (cl_tiger() && !(type == 0x15 && sub == 8)) return;     /* its window server says it. (8: the Mac OS 9 Finder only thinks that a program has quit) */
     unsigned char *r;
-    psnlow = cl_h2m(psnlow);
+    if (type == 0x15 && sub == 8) cl_after_quit = 4;
+    if (!cl_kid(psnlow)) psnlow = cl_h2m(psnlow);
     if (!cl_synth_on()) return;
     pthread_mutex_lock(&cl_sqm);
     if (((cl_sq_t + 1) & CL_SQ_MASK) != cl_sq_h) {
@@ -1217,7 +1700,20 @@ static void cl_synth(UInt32 type, UInt16 sub, UInt32 psnlow)
         cl_sq_t = (cl_sq_t + 1) & CL_SQ_MASK;
         fprintf(stderr, "[synth] queued type 0x%lx sub 0x%x psn %lx\n", (unsigned long)type, sub, (unsigned long)psnlow);
     }
-    pthread_mutex_unlock(&cl_sqm);
+    pthread_mutex_unlock(&cl_sqm); cl_awake();
+}
+/* An event that Classic Startup passes on while Mac OS 9 starts up in its window, as a record in hexadecimal. On 10.4 it comes with
+   CPSPostEventTo, addressed to a process that Mac OS 9 registers, which only 10.4's Core Graphics knows about. */
+static void cl_event_record(const char *hex)
+{
+    unsigned char r[0xac]; int i; unsigned int b;
+    for (i = 0; i < 0xac && sscanf(hex + 2 * i, "%2x", &b) == 1; i++) r[i] = b;
+    if (i < 0xac) return;
+    *(UInt32 *)(r + 0) = 0x00020000; *(UInt32 *)(r + 4) = 0xac;
+    pthread_mutex_lock(&cl_sqm);
+    if (cl_have_last && !*(UInt32 *)(r + 0x18) && !*(UInt32 *)(r + 0x1c)) memcpy(r + 0x18, cl_last_rec + 0x18, 8);
+    if (((cl_sq_t + 1) & CL_SQ_MASK) != cl_sq_h) { memcpy(cl_sq[cl_sq_t], r, 0xac); cl_sq_t = (cl_sq_t + 1) & CL_SQ_MASK; }
+    pthread_mutex_unlock(&cl_sqm); cl_poke();
 }
 static int cl_synth_pop(void *dst)
 {
@@ -1260,15 +1756,52 @@ static void cl_forward_default_events(void)
         pthread_mutex_unlock(&cl_sqm);
     }
 }
-/* 10.5's window server only signals TBE's event port now and then; poll the event stream. */
+/* Mac OS 9 wakes up 60 times a second, and an application that waits for the user (a blinking insertion point) then has a look
+   round every time: a fifth of the processor for nothing. When nothing happens (no events for some seconds, hardly any drawing,
+   no sound, few files, and Mac OS 9 waits most of the time), its timers and waits come at most every cl_lazy milliseconds. What
+   has become due meanwhile is done then (the clock stays right), and an event, a file or the network still wakes it at once.
+   CLASSICUS_LAZY=ms, 0: never. */
+static volatile int cl_lazy; static volatile uint64_t cl_awake_at, cl_idled; static volatile unsigned long cl_draws; static volatile int cl_sounds;
+static unsigned long cl_files_ext(void);
+static void cl_awake(void)
+{
+    cl_awake_at = mach_absolute_time();
+    if (cl_lazy) { cl_lazy = 0; __asm__ volatile("sync"); if (*(volatile long *)0x5e08db1c) semaphore_signal(*(volatile long *)0x5e08db1c); }
+}
+static void cl_lazy_check(void)     /* now and then */
+{
+    static int ms = -1; static double tms; static uint64_t t0, idled; static unsigned long draws, files; static int shown; uint64_t t = mach_absolute_time(); double d; int quiet;
+    if (ms < 0) { const char *v = cfg_get("CLASSICUS_LAZY"); mach_timebase_info_data_t i; mach_timebase_info(&i); tms = 1e6 * i.denom / i.numer; ms = v ? atoi(v) : 60; if (ms > 200) ms = 200; }
+    if (!ms || (d = (t - t0) / tms) < 900) return;
+    if (!cl_ready_at || time(0) < cl_ready_at + 30) cl_awake_at = t;     /* not while Mac OS 9 starts: its last steps can then wait for ever */
+    quiet = cl_idled - idled > (t - t0) / 2 && (cl_draws - draws) * 1000 / d < 4.5 && (cl_files_ext() - files) * 1000 / d < 25 && cl_sounds <= 0;
+    if (cfg_get("CLASSICUS_LAZY_LOG")) fprintf(stderr, "[lazy] %d: idle %.0f of %.0f ms, %lu drawn, %lu files, %d sounds\n", cl_lazy, (cl_idled - idled) / tms, d, cl_draws - draws, cl_files_ext() - files, cl_sounds);
+    t0 = t; idled = cl_idled; draws = cl_draws; files = cl_files_ext();
+    if (!quiet) cl_awake(); else if (!cl_lazy && t - cl_awake_at > 3000 * tms) { cl_lazy = ms; if (!shown++) fprintf(stderr, "[classicus] nothing to do: Mac OS 9's timers wait up to %d ms\n", ms); }
+}
+/* 10.5's window server only signals TBE's event port now and then: poll the event stream. Every message on that port makes
+   Mac OS 9 do some work and ends its sleep (preference "Put Classic to sleep when it is inactive"), so look here, on this
+   thread, and send one only when there are events; and a few times a second when awake, for what TBE does by the way. */
+static void cl_gather(long cid, long len);
+#define CL_ASLEEP (*(volatile long *)0x5e0837bc == 0x80)
 static void *cl_poll_thread(void *arg)
 {
-    const char *v = cfg_get("CLASSICUS_EVT_POLL"); int ms = v ? atoi(v) : 10;
+    const char *v = cfg_get("CLASSICUS_EVT_POLL"); int ms = v ? atoi(v) : 10, n = 0, always = cfg_get("CLASSICUS_EVT_POLL_ALWAYS") != 0;
     if (ms <= 0) return 0;
     while (!cl_evt_port) usleep(200000);
     for (;;) {
         usleep(ms * 1000);
-        cl_poke();
+        {   /* after such a sleep TBE waits for Mac OS 9 to say again that it is idle, which it does not if no application was opened */
+            volatile unsigned long *due = (volatile unsigned long *)0x5e0837c0, *iv = (volatile unsigned long *)0x5e0837c8;
+            if (*(volatile long *)0x5e0837bc == 0x40 && due[0] == ~0UL && due[1] == ~0UL && !(iv[0] == ~0UL && iv[1] == ~0UL)) {
+                unsigned long long d = ((unsigned long long (*)(void))0x5e00fc40)() + ((unsigned long long)iv[0] << 32 | iv[1]);
+                due[1] = (unsigned long)d; __asm__ volatile("sync"); due[0] = (unsigned long)(d >> 32); }
+        }
+        if (!always && cl_tbe_cid) {
+            cl_gather(cl_tbe_cid, 0xac);
+            if (cl_sq_h == cl_sq_t && (CL_ASLEEP || ++n * ms < 200)) continue;
+        }
+        n = 0; cl_poke();
     }
     return 0;
 }
@@ -1301,6 +1834,27 @@ static void cl_raise_windows(void)
     if (CGSGetOnScreenWindowList(cl_tbe_cid, cl_tbe_cid, 64, wids, &n) != 0) return;
     for (i = n - 1; i >= 0; i--) CGSOrderWindow(cl_tbe_cid, wids[i], 1 /* above */, 0, 0, 0, 0, 0);
 }
+/* Classic has come to the front by a click on one of its windows: the Mac OS 9 application that window belongs to, as 10.4's
+   window server told it; otherwise 0 */
+static UInt32 cl_clicked_kid(void)
+{
+    static CFArrayRef (*list)(UInt32, UInt32); static int looked; CGEventRef e; CGPoint p; CFArrayRef l; long i, n; UInt32 low = 0; int k;
+    if (!looked) { looked = 1; list = (CFArrayRef (*)(UInt32, UInt32))dlsym(RTLD_DEFAULT, "CGWindowListCopyWindowInfo"); }
+    if (!list || CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDown) > 1 || !(e = CGEventCreate(NULL))) return 0;
+    p = CGEventGetLocation(e); CFRelease(e); if (!(l = list(1 /* on screen */, 0))) return 0;
+    for (i = 0, n = CFArrayGetCount(l); i < n; i++) {
+        CFDictionaryRef d = CFArrayGetValueAtIndex(l, i), b = CFDictionaryGetValue(d, CFSTR("kCGWindowBounds")); CFNumberRef v; SInt32 layer = 0, pid = 0, wid = 0; CGRect r = {{0, 0}, {0, 0}}; float *f[4] = { &r.origin.x, &r.origin.y, &r.size.width, &r.size.height }; static const char *q[4] = { "X", "Y", "Width", "Height" };
+        if ((v = CFDictionaryGetValue(d, CFSTR("kCGWindowLayer")))) CFNumberGetValue(v, kCFNumberSInt32Type, &layer);
+        if (layer || !b) continue;      /* the menu bar, the Dock */
+        for (k = 0; k < 4; k++) { CFStringRef s = CFStringCreateWithCString(NULL, q[k], kCFStringEncodingASCII); if ((v = CFDictionaryGetValue(b, s))) CFNumberGetValue(v, kCFNumberFloat32Type, f[k]); CFRelease(s); }
+        if (!CGRectContainsPoint(r, p)) continue;
+        if ((v = CFDictionaryGetValue(d, CFSTR("kCGWindowOwnerPID")))) CFNumberGetValue(v, kCFNumberSInt32Type, &pid);
+        if ((v = CFDictionaryGetValue(d, CFSTR("kCGWindowNumber")))) CFNumberGetValue(v, kCFNumberSInt32Type, &wid);
+        if (pid == getpid()) for (k = 0; k < cl_nwowner; k++) if (cl_wowner[k].wid == wid) low = cl_wowner[k].low;
+        break;
+    }
+    CFRelease(l); return low && cl_kid(low) && !cl_child_hidden(low) ? low : 0;
+}
 static pthread_mutex_t cl_fm = PTHREAD_MUTEX_INITIALIZER;
 static void cl_front_check(void)
 {
@@ -1309,7 +1863,7 @@ static void cl_front_check(void)
     if (GetFrontProcess(&f) == 0) {
         on = f.highLongOfPSN == cl_self.highLongOfPSN && f.lowLongOfPSN == cl_self.lowLongOfPSN;
         if (on != cl_front_on_tbe) {
-            UInt32 kid = cl_front_kid();
+            UInt32 kid = cl_front_kid(), hit = on ? cl_clicked_kid() : 0; if (hit) kid = hit;
             if (on) { cl_raise_windows(); cl_synth(0x14, 0, cl_last_host.lowLongOfPSN); if (kid) cl_synth(0x15, 2, kid); }
             else if (cl_front_on_tbe == 1) { if (kid) cl_synth(0x13, 0, kid); cl_synth(0x15, 2, f.lowLongOfPSN); }
             if (on || cl_front_on_tbe == 1) cl_poke();
@@ -1324,6 +1878,7 @@ static void cl_front_check(void)
 static void cl_process_check(void)
 {
     static UInt32 known[256], now[256]; static int nk = -1; int n = 0, i, j; ProcessSerialNumber p = {0, kNoProcess};
+    if (cl_finder_new && ++cl_finder_new > 3) { cl_finder_new = 0; cl_finder_creator(); }
     while (n < 256 && GetNextProcess(&p) == noErr) if (!cl_skip_self(&p)) now[n++] = p.lowLongOfPSN;
     if (nk >= 0) {
         int any = 0;
@@ -1366,26 +1921,251 @@ static long cl_cover_window(int w, int h)
     }
     CGSReleaseRegion(reg); return wid;
 }
+static void cl_cover_clean(int w, int h);
+static volatile long cl_gl_wid; static void * volatile cl_gl_ctx;    /* the window a program draws in with OpenGL or QuickDraw 3D */
+extern long CGSGetWindowLevel(long cid, long wid, long *level);
 static void cl_kiosk_check(void)
 {
-    static int on; static long cover; int want = 0; unsigned char oi = 1; CGRect cr; long wids[64], n = 0, i;
+    static int on; static long cover, high, level; long top = 0; int want = 0; unsigned char oi = 1; CGRect cr; long wids[64], n = 0, i;
     if (!cl_is_105() || !cl_tbe_cid) return;
     if (cl_mbar_wid && cl_front_on_tbe == 1 && cl_front_kid() && CGSWindowIsOrderedIn(cl_tbe_cid, cl_mbar_wid, &oi) == 0) {
         CGRect r, m; CGDirectDisplayID d = CGMainDisplayID(); size_t w = CGDisplayPixelsWide(d), h = CGDisplayPixelsHigh(d);
         if (oi && CGSGetWindowBounds(cl_tbe_cid, cl_mbar_wid, &m) == 0 && CGRectIsEmpty(m)) oi = 0;      /* TBE empties its shape instead */
+        {   /* The Mac OS 9 Finder always has a menu bar, but stays without when it comes forward because another application quit: tell TBE once more */
+            static int bare, told; UInt32 low = cl_front_kid(); struct cl_child *k = cl_kid(low);
+            if (!oi && k && k->type == 'FNDR' && !strcmp(cl_curapp(), k->name)) { if (++bare % 5 == 0 && told < 4) { told++; cl_synth(0x13, 0, low); cl_synth(0x14, 0, cl_last_host.lowLongOfPSN); cl_synth(0x15, 2, low); cl_poke(); } oi = 1; } else bare = told = 0;
+        }
         if (!oi && CGSGetOnScreenWindowList(cl_tbe_cid, cl_tbe_cid, 64, wids, &n) == 0)
-            for (i = 0; i < n && !want; i++) if (wids[i] != cl_mbar_wid && CGSGetWindowBounds(cl_tbe_cid, wids[i], &r) == 0 &&
-                r.origin.x <= 0 && r.origin.y <= 0 && r.origin.x + r.size.width >= w && r.origin.y + r.size.height >= h) want = 1;
+            for (i = 0; i < n && !top; i++) if (wids[i] != cl_mbar_wid && CGSGetWindowBounds(cl_tbe_cid, wids[i], &r) == 0 &&
+                r.origin.x <= 0 && r.origin.y <= 0 && r.origin.x + r.size.width >= w && r.origin.y + r.size.height >= h) { want = 1; if (wids[i] == cl_gl_wid) top = wids[i]; }
     }
+    /* 3D pictures aren't in the framebuffer that the cover shows: then the program's own window goes in front of the menu bar */
+    {   /* a window that comes up while the 3D window is raised (an alert, mostly) belongs in front of it: the 3D window goes back down until it's gone */
+        static long behind[64], below, front; static int nb; CGRect r; int j;
+        if (top) {
+            if (top != below) { below = top; front = 0; memcpy(behind, wids, sizeof behind); nb = n; }
+            for (i = 0; i < n && !front; i++) {
+                for (j = 0; j < nb && behind[j] != wids[i]; j++) ;
+                if (j == nb && wids[i] != cl_mbar_wid && wids[i] != top && !CGSGetWindowBounds(cl_tbe_cid, wids[i], &r) && r.size.width >= 60 && r.size.height >= 30) front = wids[i];
+            }
+            if (front) { for (i = 0; i < n && wids[i] != front; i++) ; if (i == n) front = 0; }
+            if (front && high) { CGSSetWindowLevel(cl_tbe_cid, high, level, 0, 0, 0, 0, 0); CGSOrderWindow(cl_tbe_cid, high, -1, front, 0, 0, 0, 0); fprintf(stderr, "[classicus] window %lx in front of the 3D window\n", front); high = 0; }
+            if (front) top = 0;
+        } else if (!want) below = front = 0;
+    }
+    if (top != high) {
+        if (high) CGSSetWindowLevel(cl_tbe_cid, high, level, 0, 0, 0, 0, 0);
+        if (top && !CGSGetWindowLevel(cl_tbe_cid, top, &level)) CGSSetWindowLevel(cl_tbe_cid, top, 26, 0, 0, 0, 0, 0);
+        fprintf(stderr, "[classicus] 3D window over the menu bar: %lx (was %lx)\n", top, high); high = top;
+    }
+    if (top) want = 0;
     if (want != on) {
         on = want;
         if (want && (cover = cl_cover_window(CGDisplayPixelsWide(CGMainDisplayID()), 22))) {
-            CGSOrderWindow(cl_tbe_cid, cover, 1, 0, 0, 0, 0, 0); if (CGSGetWindowBounds(cl_tbe_cid, cover, &cr) == 0) cl_own_flush(cl_tbe_cid, cr); }
+            cl_cover_clean(CGDisplayPixelsWide(CGMainDisplayID()), 22); CGSOrderWindow(cl_tbe_cid, cover, 1, 0, 0, 0, 0, 0); if (CGSGetWindowBounds(cl_tbe_cid, cover, &cr) == 0) cl_own_flush(cl_tbe_cid, cr); }
         else if (!want && cover) { CGSOrderWindow(cl_tbe_cid, cover, 0, 0, 0, 0, 0, 0); cover = 0; }
         fprintf(stderr, "[classicus] full-screen Mac OS 9 program: %s (cover window %lx)\n", want ? "menu bar covered" : "gone", cover);
     }
 }
-static void *cl_front_thread(void *arg) { while (!cl_evt_port) usleep(200000); for (;;) { static int n; usleep(150000); cl_front_check(); cl_kiosk_check(); if (cl_keep_step) cl_keep_front(); if (++n % 6 == 0) cl_process_check(); } return 0; }
+/* 10.6 doesn't deliver TBE's volume notifications: look for disks that came or went, and call its handler (0x5e01ed04) */
+static void cl_volume_check(void)
+{
+    static FSVolumeRefNum known[128]; static int nk = -1, on = -1; FSVolumeRefNum now[128]; int n = 0, i, j;
+    struct { UInt32 link; UInt16 type; SInt16 vol; UInt32 context; SInt16 err; UInt16 pad[24]; } note;
+    if (on < 0) on = dlsym(RTLD_DEFAULT, "classicus_picture_diff") != 0;
+    if (!on || !*(volatile unsigned char *)0x5e095fc0) return;
+    while (n < 128 && FSGetVolumeInfo(kFSInvalidVolumeRefNum, n + 1, &now[n], kFSVolInfoNone, 0, 0, 0) == noErr) n++;
+    if (nk >= 0) {
+        for (i = 0; i < nk; i++) { for (j = 0; j < n && now[j] != known[i]; j++) ; if (j == n) { fprintf(stderr, "[classicus] volume %d is gone\n", known[i]); memset(&note, 0, sizeof note); note.type = 4; note.vol = known[i]; ((long (*)(void *))0x5e01ed04)(&note); } }
+        for (i = 0; i < n; i++) { for (j = 0; j < nk && known[j] != now[i]; j++) ; if (j == nk) break; }
+        if (i < n) { fprintf(stderr, "[classicus] new volume %d\n", now[i]); memset(&note, 0, sizeof note); note.vol = now[i]; ((long (*)(void *))0x5e01ed04)(&note); }
+    }
+    memcpy(known, now, sizeof now); nk = n;
+}
+/* When a Mac OS 9 application quits and another one comes forward, Classic stays the front process of Mac OS X, so TBE isn't activated and
+   leaves its menu bar hidden: Mac OS X's stayed on screen. Tell TBE once more, and which application it is: the one with the front window. */
+static volatile int cl_kid_quit;
+static void cl_kid_quit_check(void)
+{
+    long wids[64], n = 0, i; int j; UInt32 low = 0; unsigned char oi = 0; CGRect m;
+    if (!cl_kid_quit) return;
+    cl_kid_quit--;
+    if (cl_front_on_tbe != 1 || !cl_tbe_cid || !cl_mbar_wid || !cl_tbe_is_front()) return;
+    if (cl_kid_quit % 6 != 3 || CGSWindowIsOrderedIn(cl_tbe_cid, cl_mbar_wid, &oi)) return;
+    if (oi && CGSGetWindowBounds(cl_tbe_cid, cl_mbar_wid, &m) == 0 && CGRectIsEmpty(m)) oi = 0;
+    if (CGSGetOnScreenWindowList(cl_tbe_cid, cl_tbe_cid, 64, wids, &n) == 0)
+        for (i = 0; i < n && !low; i++) if (wids[i] != cl_mbar_wid) for (j = 0; j < cl_nwowner; j++) if (cl_wowner[j].wid == wids[i]) {
+            struct cl_child *k = cl_kid(cl_wowner[j].low); if (k && cl_app_type(k->type) && k->creator != 'bbox' && !cl_child_hidden(k->low)) low = k->low; }
+    if (low) cl_front_low = low; else low = cl_front_kid();
+    if (oi || !low) return;
+    fprintf(stderr, "[classicus] an application quit, %lx is in front without a menu bar: re-activating\n", (unsigned long)low);
+    cl_synth(0x13, 0, low); cl_synth(0x14, 0, cl_last_host.lowLongOfPSN); cl_synth(0x15, 2, low); cl_poke();
+}
+/* If the application that quits had just been in front, Mac OS 9 puts another one of Mac OS X's in front in its own books */
+static void cl_quit_front(void) { UInt32 kid; if (cl_after_quit && !--cl_after_quit && cl_front_on_tbe == 1 && cl_tbe_is_front() && (kid = cl_front_kid())) { cl_synth(0x15, 2, kid); cl_poke(); } }
+/* A full-screen program that is forced to quit, or crashes, leaves its cover over everything and the screen in its resolution.
+   (On 10.4 too.) What it changed is noted here, and put back when it is gone. */
+static struct { long disp; UInt32 low; CFDictionaryRef mode; } cl_was[8];
+/* for the Classicus application, which puts the displays back if Classic itself ends before the program does: display, width, height, bits, refresh rate */
+static void cl_mode_file(void)
+{
+    char p[64], b[600]; int i, fd, n = 0; snprintf(p, sizeof p, "/tmp/classicus-%d.modes", (int)getuid());
+    for (i = 0; i < 8; i++) if (cl_was[i].low) {
+        long v[3] = { 0, 0, 0 }; double r = 0; const CFStringRef k[3] = { kCGDisplayWidth, kCGDisplayHeight, kCGDisplayBitsPerPixel }; CFNumberRef x; int j;
+        for (j = 0; j < 3; j++) if ((x = CFDictionaryGetValue(cl_was[i].mode, k[j]))) CFNumberGetValue(x, kCFNumberLongType, &v[j]);
+        if ((x = CFDictionaryGetValue(cl_was[i].mode, kCGDisplayRefreshRate))) CFNumberGetValue(x, kCFNumberDoubleType, &r);
+        n += snprintf(b + n, sizeof b - n, "%lx %ld %ld %ld %g\n", (unsigned long)cl_was[i].disp, v[0], v[1], v[2], r);
+    }
+    cl_as_user(); unlink(p); if (n && (fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0600)) >= 0) { write(fd, b, n); close(fd); } cl_as_root();
+}
+static void cl_mode_note(long disp)
+{
+    int i, e = -1; UInt32 low = cl_front_low;
+    for (i = 0; i < 8; i++) { if (cl_was[i].low && cl_was[i].disp == disp) return; if (!cl_was[i].low && e < 0) e = i; }
+    if (e < 0 || !low || !cl_kid(low) || !(cl_was[e].mode = CGDisplayCurrentMode((CGDirectDisplayID)disp))) return;
+    CFRetain(cl_was[e].mode); cl_was[e].disp = disp; cl_was[e].low = low; cl_mode_file();
+}
+static void cl_mode_forget(int i) { CFRelease(cl_was[i].mode); cl_was[i].low = 0; cl_mode_file(); }
+static void cl_follow_outside(long disp);
+/* full-screen OpenGL: the display is captured, switched, and the context drawn to all of it */
+extern int CGLSetFullScreen(void *ctx), CGLClearDrawable(void *ctx), CGLDestroyContext(void *ctx);
+static void * volatile cl_fs_ctx; static volatile CGDirectDisplayID cl_fs_disp; static volatile UInt32 cl_fs_low;
+static CGDisplayErr cl_CGDisplayCapture(CGDirectDisplayID d) { CGDisplayErr r; cl_mode_note((long)d); if (!(r = CGDisplayCapture(d))) { cl_fs_disp = d; cl_fs_low = cl_front_low; } return r; }
+static CGDisplayErr cl_CGDisplayRelease(CGDirectDisplayID d) { if (d == cl_fs_disp) cl_fs_disp = 0; return CGDisplayRelease(d); }
+static CGDisplayErr cl_CGDisplaySwitchToMode(CGDirectDisplayID d, CFDictionaryRef m) { cl_mode_time = cl_now(); return CGDisplaySwitchToMode(d, m); }
+DYLD_INTERPOSE(cl_CGDisplaySwitchToMode, CGDisplaySwitchToMode)
+/* For the whole session, like Mac OS 9's own changes: what CGDisplaySwitchToMode does ends with this process, and the display would go to the program's resolution then */
+static CGError cl_mode_back(CGDirectDisplayID d, CFDictionaryRef m)
+{
+    CGDisplayConfigRef c; CGError e; cl_mode_time = cl_now();
+    if ((e = CGBeginDisplayConfiguration(&c))) return e;
+    if ((e = CGConfigureDisplayMode(c, d, m))) { CGCancelDisplayConfiguration(c); return e; }
+    return CGCompleteDisplayConfiguration(c, kCGConfigureForSession);
+}
+extern int CGLSetSurface(void *ctx, int cid, int wid, int sid);
+static int cl_CGLSetSurface(void *c, int cid, int wid, int sid) { int r = CGLSetSurface(c, cid, wid, sid); if (!r) { cl_gl_wid = wid; cl_gl_ctx = c; } return r; }
+DYLD_INTERPOSE(cl_CGLSetSurface, CGLSetSurface)
+static int cl_CGLSetFullScreen(void *c) { int r = CGLSetFullScreen(c); if (!r) cl_fs_ctx = c; return r; }
+static int cl_CGLClearDrawable(void *c) { if (c == cl_fs_ctx) cl_fs_ctx = 0; if (c == cl_gl_ctx) cl_gl_wid = 0; return CGLClearDrawable(c); }
+static int cl_CGLDestroyContext(void *c) { if (c == cl_fs_ctx) cl_fs_ctx = 0; if (c == cl_gl_ctx) cl_gl_wid = 0; return CGLDestroyContext(c); }
+DYLD_INTERPOSE(cl_CGDisplayCapture, CGDisplayCapture)
+DYLD_INTERPOSE(cl_CGDisplayRelease, CGDisplayRelease)
+DYLD_INTERPOSE(cl_CGLSetFullScreen, CGLSetFullScreen)
+DYLD_INTERPOSE(cl_CGLClearDrawable, CGLClearDrawable)
+DYLD_INTERPOSE(cl_CGLDestroyContext, CGLDestroyContext)
+static void cl_left_check(void)
+{
+    static int gone; int i, dead = 0; long wids[64], n = 0, lv;
+    for (i = 0; i < 8 && !(cl_was[i].low && !cl_kid(cl_was[i].low)); i++) ;
+    if (i == 8) { gone = 0; return; }
+    if (++gone < 10) return;     /* 1.5 s for Mac OS 9 to do it itself */
+    gone = 0; dead = cl_was[i].low == cl_killed;
+    if (cl_fs_disp && !cl_kid(cl_fs_low)) {
+        CGDirectDisplayID d = cl_fs_disp; void *c = cl_fs_ctx; dead = 1; cl_fs_disp = 0; cl_fs_ctx = 0;
+        if (c) CGLClearDrawable(c);
+        for (i = 0; i < 8; i++) if (cl_was[i].low && cl_was[i].disp == (long)d) cl_mode_back(d, cl_was[i].mode);
+        CGDisplayRelease(d); fprintf(stderr, "[gfx] a full-screen program is gone: its display is released\n");
+    }
+    if (cl_tbe_cid && CGSGetOnScreenWindowList(cl_tbe_cid, cl_tbe_cid, 64, wids, &n) == 0)
+        while (n-- > 0) if (!CGSGetWindowLevel(cl_tbe_cid, wids[n], &lv) && lv >= CGShieldingWindowLevel()) { dead = 1; CGSOrderWindow(cl_tbe_cid, wids[n], 0, 0, 0, 0, 0, 0); fprintf(stderr, "[gfx] the cover of a full-screen program that is gone is removed\n"); }
+    for (i = 0; i < 8; i++) if (cl_was[i].low && !cl_kid(cl_was[i].low)) {
+        CGRect b = CGDisplayBounds((CGDirectDisplayID)cl_was[i].disp); long w = 0, h = 0; CFNumberRef v;
+        if ((v = CFDictionaryGetValue(cl_was[i].mode, kCGDisplayWidth))) CFNumberGetValue(v, kCFNumberLongType, &w);
+        if ((v = CFDictionaryGetValue(cl_was[i].mode, kCGDisplayHeight))) CFNumberGetValue(v, kCFNumberLongType, &h);
+        if (dead) {
+            if (w != (long)b.size.width || h != (long)b.size.height) fprintf(stderr, "[gfx] display %lx goes back to %ldx%ld: %d\n", cl_was[i].disp, w, h, (int)cl_mode_back((CGDirectDisplayID)cl_was[i].disp, cl_was[i].mode));
+            else cl_follow_outside(cl_was[i].disp);
+        }
+        cl_mode_forget(i);
+    }
+}
+/* When a program is ended by force, Mac OS 9 gives its memory back and then still takes a few steps on the program's stack. On a real Mac the memory is still
+   there; Classic (10.4's too) has handed it to Mac OS X by then: it crashes, or opens nothing any more. So such memory stays a while longer. Classic gives memory
+   back with vm_deallocate, vm_allocate at the same place and vm_protect(none), and takes it into use again with vm_protect. */
+static struct { vm_address_t a; vm_size_t n; double t; } cl_late[16]; static pthread_mutex_t cl_late_m = PTHREAD_MUTEX_INITIALIZER; 
+static int cl_late_find(vm_address_t a, vm_size_t n) { int i; for (i = 0; i < 16; i++) if (cl_late[i].n == n && cl_late[i].a == a) return i; return -1; }
+static kern_return_t cl_vm_deallocate(vm_map_t t, vm_address_t a, vm_size_t n)
+{
+    int i; unsigned long from = (unsigned long)__builtin_return_address(0);
+    if (from == 0x5e031b60 && n && cl_term_at && cl_now() - cl_term_at < 20) {
+        pthread_mutex_lock(&cl_late_m);
+        for (i = 0; i < 16 && cl_late[i].n; i++) ;
+        if (i < 16) { cl_late[i].a = a; cl_late[i].n = n; cl_late[i].t = cl_now(); }
+        pthread_mutex_unlock(&cl_late_m);
+        if (i < 16) { fprintf(stderr, "[classicus] memory of an ended program (%lx+%lx) stays a while\n", (long)a, (long)n); return KERN_SUCCESS; }
+    }
+    return vm_deallocate(t, a, n);
+}
+DYLD_INTERPOSE(cl_vm_deallocate, vm_deallocate)
+static kern_return_t cl_vm_allocate(vm_map_t t, vm_address_t *a, vm_size_t n, int anywhere)
+{
+    int i = -1; if (!(anywhere & 1) && a) { pthread_mutex_lock(&cl_late_m); i = cl_late_find(*a, n); pthread_mutex_unlock(&cl_late_m); }
+    return i >= 0 ? KERN_SUCCESS : vm_allocate(t, a, n, anywhere);
+}
+DYLD_INTERPOSE(cl_vm_allocate, vm_allocate)
+static kern_return_t cl_vm_protect(vm_map_t t, vm_address_t a, vm_size_t n, boolean_t m, vm_prot_t p)
+{
+    int i; kern_return_t r; pthread_mutex_lock(&cl_late_m);
+    if (!p && cl_late_find(a, n) >= 0) { pthread_mutex_unlock(&cl_late_m); return KERN_SUCCESS; }
+    for (i = 0; i < 16; i++) if (cl_late[i].n && a < cl_late[i].a + cl_late[i].n && a + n > cl_late[i].a) cl_late[i].n = 0;     /* in use again */
+    r = vm_protect(t, a, n, m, p); pthread_mutex_unlock(&cl_late_m); return r;
+}
+DYLD_INTERPOSE(cl_vm_protect, vm_protect)
+static void cl_late_check(void)
+{
+    int i; for (i = 0; i < 16; i++) if (cl_late[i].n && cl_now() - cl_late[i].t > 15) {
+        pthread_mutex_lock(&cl_late_m);
+        if (cl_late[i].n && cl_now() - cl_late[i].t > 15) { vm_address_t a = cl_late[i].a; vm_size_t n = cl_late[i].n; cl_late[i].n = 0;
+            vm_deallocate(mach_task_self(), a, n); vm_allocate(mach_task_self(), &a, n, 0); vm_protect(mach_task_self(), a, n, 0, VM_PROT_NONE); vm_inherit(mach_task_self(), a, n, VM_INHERIT_NONE); }
+        pthread_mutex_unlock(&cl_late_m); }
+}
+/* An application that is forced to quit while Classic goes to the background can stay, half ended: bring it forward and end it once more */
+static int cl_kill_hard;     /* one had to be ended twice: after that Mac OS 9 often opens nothing any more, with 10.4's Classic too */
+static void cl_kill_check(void)
+{
+    static int step; UInt32 low = cl_killed; double e;
+    if (!low || !cl_kid(low) || cl_kill_end >= cl_kill_start) { step = 0; return; }
+    e = cl_now() - cl_kill_start; if (e < 1) step = 0;
+    if (e > 9 && step == 0) { step = 1; cl_kill_hard = 1; fprintf(stderr, "[classicus] %lx is still there: once more\n", (unsigned long)low); cl_front_request(low); }
+    else if (e > 13 && step == 1) { step = 2; cl_enqueue_req(1, low, ""); cl_synth(0x15, 0x10, low); cl_poke(); }
+}
+/* Mac OS 9 doesn't get round to opening something: the program in front keeps it busy, or it has crashed (then 10.4's Classic just sat there). Ask. */
+static void *cl_stuck_ask(void *arg)
+{
+    UInt32 id = cl_out_id; CFOptionFlags o = 0; SInt32 e = 0; CFUserNotificationRef u; const void *k[4], *v[4]; CFDictionaryRef d;
+    CFStringRef n = CFStringCreateWithCString(0, cl_out_name, kCFStringEncodingUTF8), t;
+    t = CFStringCreateWithFormat(0, 0, cl_kill_hard ? CFSTR("Mac OS 9 hasn%Ct opened %C%@%C yet. It has probably stopped working since a program was forced to quit. If you force Classic to quit, it starts again when you open something, but changes in open Mac OS 9 documents that are not saved are lost.")
+        : CFSTR("Mac OS 9 hasn%Ct opened %C%@%C yet. Another Mac OS 9 program may be busy, or Mac OS 9 has stopped working. If you force Classic to quit, changes in open Mac OS 9 documents that are not saved are lost."), (UniChar)0x2019, (UniChar)0x201c, n ? n : CFSTR("the file"), (UniChar)0x201d);
+    fprintf(stderr, "[classicus] \"%s\" isn't opening: asking\n", cl_out_name);
+    k[0] = kCFUserNotificationAlertHeaderKey; v[0] = CFSTR("Classic is not responding."); k[1] = kCFUserNotificationAlertMessageKey; v[1] = t;
+    k[2] = kCFUserNotificationDefaultButtonTitleKey; v[2] = CFSTR("Wait"); k[3] = kCFUserNotificationAlternateButtonTitleKey; v[3] = CFSTR("Force Classic to Quit");
+    d = CFDictionaryCreate(0, k, v, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if ((u = CFUserNotificationCreate(0, 180, kCFUserNotificationCautionAlertLevel, &e, d))) {
+        while (CFUserNotificationReceiveResponse(u, 1, &o)) if (cl_out_id != id) { CFUserNotificationCancel(u); o = 0; break; }     /* it has opened after all */
+        if (cl_out_id == id && (o & 3) == kCFUserNotificationAlternateResponse) { fprintf(stderr, "[classicus] forced to quit\n"); cl_ready_cleanup(); kill(getpid(), SIGKILL); }
+        CFRelease(u);
+    }
+    CFRelease(d); CFRelease(t); if (n) CFRelease(n); return 0;
+}
+static void cl_stuck_check(void)
+{
+    static UInt32 asked; static double lim; pthread_t th;
+    if (!lim) { const char *v = cfg_get("CLASSICUS_STUCK_S"); lim = v && atof(v) > 0 ? atof(v) : 30; }
+    if (!cl_out_id || !cl_out_name[0] || cl_out_id == asked || cl_now() - cl_out_t < (cl_kill_hard && lim > 10 ? 10 : lim) || !cl_ready_at || time(0) < cl_ready_at + 45) return;
+    asked = cl_out_id; if (!pthread_create(&th, 0, cl_stuck_ask, 0)) pthread_detach(th);
+}
+static void *cl_front_thread(void *arg) { while (!cl_evt_port) usleep(200000); for (;;) { static int n; usleep(150000); cl_front_check(); cl_quit_front(); cl_kid_quit_check(); cl_kiosk_check(); cl_kill_check(); cl_late_check(); cl_stuck_check(); cl_left_check(); cl_lazy_check(); if (cl_keep_step) cl_keep_front(); if (++n % 6 == 0) { cl_process_check(); cl_volume_check(); } } return 0; }
+/* On 10.4 the Dock has no icon for the Mac OS 9 Finder, whose desktop is behind Mac OS X's: when it is chosen in Mac OS 9's application menu
+   and has no window, open one. (Not right after it has started.) */
+static void cl_tiger_front(UInt32 low)
+{
+    struct cl_child *k = cl_kid(low); static UInt32 was;
+    if (k && low != was && k->type == 'FNDR' && k->creator != 'bbox') cl_finder_front = cl_now();
+    was = low; if (k) cl_front_low = low; cl_front_on_tbe = k != 0;
+}
+static void *cl_tiger_thread(void *arg) { while (!cl_evt_port) usleep(200000); for (;;) { double f = cl_finder_front; ProcessSerialNumber p; usleep(150000);
+    if (GetFrontProcess(&p) == noErr && !p.highLongOfPSN) cl_tiger_front(p.lowLongOfPSN);
+    if (f && cl_now() - f > 0.6) { cl_finder_front = 0; if (cl_now() - cl_finder_born > 15 && cl_front_on_tbe == 1) cl_finder_window(1); } cl_left_check(); cl_late_check(); cl_lazy_check(); } return 0; }
 extern long CGSWindowIsOrderedIn(long, long, unsigned char *);
 static int cl_is_105(void);
 /* Spaces: an application that comes forward and has windows, but none in the space on screen, takes the user to them (the
@@ -1458,16 +2238,18 @@ static void cl_child_to_front(UInt32 low)
 static int cl_own_flush(long cid, CGRect dirty);
 static int cl_lut_dirty_ext(void);
 static int cl_leopard_gfx;
+static void cl_refresh(int all);
 static void *cl_refresh_thread(void *arg)
 {
     const char *v = cfg_get("CLASSICUS_REFRESH_MS"); int ms = v ? atoi(v) : 500;
     if (ms <= 0) return 0;
-    for (;;) { int k; for (k = 0; k < ms && !cl_lut_dirty_ext(); k += 25) usleep(25000); if (cl_leopard_gfx && cl_tbe_cid) cl_own_flush(cl_tbe_cid, CGRectMake(-16384, -16384, 32768, 32768)); }
+    for (;;) { int k, lut = 0; for (k = 0; k < (cl_lazy && cl_front_on_tbe != 1 ? 2 * ms : ms) && !(lut = cl_lut_dirty_ext()); k += 25) usleep(25000); cl_refresh(lut); }
     return 0;
 }
 static int cl_kids_used(int i) { return cl_kids[i].used && cl_app_type(cl_kids[i].type) && cl_kids[i].creator != 'bbox'; }
 static struct cl_child *cl_kid_at(int i) { return &cl_kids[i]; }
 static UInt32 cl_kid_low(int i) { return cl_kids[i].low; }
+static int cl_kids_used_any(int i) { return cl_kids[i].used; }
 static OSType cl_kid_type(int i) { return cl_kids[i].type; }
 /* Hidden Mac OS 9 applications. Mac OS 9 hides an application itself (its menu's Hide, or our service request) and reports
    it by setting attribute 0x400000 of the process; 10.4 then tells every application (notifications 0x20 hidden, 0x40 shown). */
@@ -1488,6 +2270,7 @@ static int cl_is_child(UInt32 low) { return cl_kid(low) != 0; }
 static void cl_front_request(unsigned long low)
 {
     if (!cl_kid((UInt32)low)) return;
+    if (cl_tiger()) { ProcessSerialNumber s = { 0, 0 }; s.lowLongOfPSN = low; SetFrontProcess(&s); return; }
     cl_front_low = (UInt32)low; cl_space_follow((UInt32)low);
     if (cl_tbe_is_front() && cl_front_on_tbe == 1) { cl_raise_windows(); cl_synth(0x15, 2, (UInt32)low); cl_poke(); }
     else { ProcessSerialNumber s; cl_self_psn(); s = cl_self; SetFrontProcess(&s); }   /* the watcher then tells Mac OS 9 */
@@ -1495,6 +2278,7 @@ static void cl_front_request(unsigned long low)
 static void classicus_start_synth(void)
 {
     pthread_t th; if (!cl_synth_on()) return;
+    if (cl_tiger()) { pthread_create(&th, 0, cl_tiger_thread, 0); if (cl_own_gfx()) pthread_create(&th, 0, cl_refresh_thread, 0); return; }
     pthread_create(&th, 0, cl_front_thread, 0);
     pthread_create(&th, 0, cl_poll_thread, 0);
     pthread_create(&th, 0, cl_refresh_thread, 0);
@@ -1507,6 +2291,10 @@ static long cl_CPSGetProcessInfo(long a,long b,long c,long d,long e,long f,long 
     if (cl_is_fake(p) && (k = cl_kid(p->lowLongOfPSN))) {
         long r; cl_self_psn();
         r = CPSGetProcessInfo((long)&cl_self, b, c, d, e, f, g, h);
+        if (r) {        /* 10.4 on an Intel Mac doesn't know TBE. An error would tell Mac OS 9 that Classic isn't in front, and it closes a menu that stays open after a click */
+            static int n; if (!n++) fprintf(stderr, "[cps] no information about this process (%ld)\n", r);
+            if (b) memset((void *)b, 0, 0x2c); r = 0;
+        }
         if (b) { UInt32 *w = (UInt32 *)b; w[0] = cl_self.highLongOfPSN; w[1] = cl_h2m(cl_self.lowLongOfPSN); w[4] = 0; /* flavour: 0 = Classic (TBE itself has 2). Mac OS 9 asks through BAL 0x162c (TBE 0x5e060408) whether a Classic process is in front and closes click-to-open menus if not */ w[6] = k->type; w[7] = k->creator; w[8] = 0xffffffff; }
         if (e) { UInt32 *w = (UInt32 *)e; w[0] = 0; w[1] = k->low; }
         if (f && g > 0) strlcpy((char *)f, k->name, (size_t)g);
@@ -1528,8 +2316,12 @@ static long cl_CPSSignalAppReady(long a,long b,long c,long d,long e,long f,long 
     if (cl_is_fake(p)) { struct cl_child *k = cl_kid(p->lowLongOfPSN); long r; cl_self_psn(); r = CPSSignalAppReady((long)&cl_self,b,c,d,e,f,g,h);
         fprintf(stderr, "[cps] CPSSignalAppReady(child %lx) = %ld\n", (unsigned long)p->lowLongOfPSN, r);
         if (k && cl_app_type(k->type) && k->creator != 'bbox') cl_child_to_front(p->lowLongOfPSN);
-        if (k && (k->type == 'FNDR' && k->creator == 'bbox') && k->creator == 'bbox') { if (cl_real_finder()) cl_finder_start(); cl_mark_ready(p->lowLongOfPSN); fprintf(stderr, "[classicus] Mac OS 9 is ready\n"); }
+        if (k && (k->type == 'FNDR' && k->creator == 'bbox') && k->creator == 'bbox') { if (cl_real_finder()) cl_finder_start(); cl_mark_ready(p->lowLongOfPSN); cl_ready_at = time(0); fprintf(stderr, "[classicus] Mac OS 9 is ready\n"); }
         return 0; }
+    if (cl_tiger()) {
+        UInt32 low = (unsigned long)a > 0x1000 ? p->lowLongOfPSN : 0; struct cl_child *k = cl_kid(low); long r = CPSSignalAppReady(a,b,c,d,e,f,g,h);
+        if (k && k->type == 'FNDR' && k->creator == 'bbox') { if (cl_real_finder()) { cl_finder_start(); TBE_DoServiceRequests(); } cl_mark_ready(low); cl_ready_at = time(0); fprintf(stderr, "[classicus] Mac OS 9 is ready\n"); }
+        return r; }
     { CL_PSN_IN(a) return CPSSignalAppReady(a,b,c,d,e,f,g,h); }
 }
 DYLD_INTERPOSE(cl_CPSSignalAppReady, CPSSignalAppReady)
@@ -1620,21 +2412,26 @@ static long cl_CPSGetFrontProcess(long a,long b,long c,long d,long e,long f,long
     long r = CPSGetFrontProcess(a,b,c,d,e,f,g,h); ProcessSerialNumber *p = (ProcessSerialNumber *)a;
     cl_self_psn();
     if (r == 0 && p && p->highLongOfPSN == cl_self.highLongOfPSN && p->lowLongOfPSN == cl_self.lowLongOfPSN && cl_front_low && cl_kid(cl_front_low)) { p->highLongOfPSN = 0; p->lowLongOfPSN = cl_front_low; }
-    if (r == 0) cl_psn_out(a);
+    else if (r == 0) cl_psn_out(a);     /* not for ours: 10.4's own look the same, and Mac OS 9 closed its menus after a click because Classic didn't seem to be in front */
     return r;
 }
 DYLD_INTERPOSE(cl_CPSGetFrontProcess, CPSGetFrontProcess)
 extern long CPSUnregisterChild(long,long,long,long,long,long,long,long);
 static long cl_CPSUnregisterChild(long a,long b,long c,long d,long e,long f,long g,long h)
 {
+    int quit = 0;
     const ProcessSerialNumber *p = (const ProcessSerialNumber *)a; struct cl_child *k;
-    if (cl_is_fake(p)) { if ((k = cl_kid(p->lowLongOfPSN))) { fprintf(stderr, "[classicus] child %lx (%s) exited\n", (unsigned long)k->low, k->name); k->used = 0; }
+    if (cl_is_fake(p) || (cl_tiger() && (unsigned long)a > 0x1000 && cl_kid(p->lowLongOfPSN))) { if ((k = cl_kid(p->lowLongOfPSN))) { fprintf(stderr, "[classicus] child %lx (%s) exited\n", (unsigned long)k->low, k->name); if (k->type == 'csui' && !cl_csui_done) cl_csui_done = time(0); quit = cl_app_type(k->type) && k->creator != 'bbox'; k->used = 0; if (p->lowLongOfPSN == cl_killed) cl_kill_end = cl_now(); }
         cl_write_apps_file();
+        if (cl_tiger()) { int i; for (i = 0; i < cl_nwowner; i++) if (cl_wowner[i].low == p->lowLongOfPSN) { cl_wowner[i] = cl_wowner[--cl_nwowner]; i--; }
+            if (cl_front_low == p->lowLongOfPSN) cl_front_low = 0; return CPSUnregisterChild(a,b,c,d,e,f,g,h); }
         { int i, m = 0; for (i = 0; i < cl_nwowner; i++) if (cl_wowner[i].low == p->lowLongOfPSN) {
+              if (cl_wowner[i].wid == cl_mbar_wid) { cl_wowner[i].low = 0; continue; }      /* the menu bar, which was drawn again while this application (a full-screen game) was in front, is for all of them */
               if (cl_tbe_cid) CGSOrderWindow(cl_tbe_cid, cl_wowner[i].wid, 0, 0, 0, 0, 0, 0);
               cl_wowner[i] = cl_wowner[--cl_nwowner]; i--; m++; }
           if (m) fprintf(stderr, "[classicus]   ordered out %d window(s) of the child\n", m); }
-        if (cl_front_low == p->lowLongOfPSN) cl_front_low = 0; return 0; }
+        if (cl_front_low == p->lowLongOfPSN) cl_front_low = 0;
+        if (quit) cl_kid_quit = 21; return 0; }
     { CL_PSN_IN(a) return CPSUnregisterChild(a,b,c,d,e,f,g,h); }
 }
 DYLD_INTERPOSE(cl_CPSUnregisterChild, CPSUnregisterChild)
@@ -1654,6 +2451,8 @@ static long cl_aeCheckinApp(long a,long b,long c,long d,long e,long f,long g,lon
         return port;
     }
     { CL_PSN_IN(a) r = aeCheckinApp(a,b,c,d,e,f,g,h); }
+    if (cl_tiger()) { struct cl_child *k = (unsigned long)a > 0x1000 ? cl_kid(((const ProcessSerialNumber *)a)->lowLongOfPSN) : 0; if (k) k->aeport = (mach_port_t)r; return r; }
+    if (!r) { mach_port_t p = AEGetRegisteredMachPort(); if (p) { r = p; if (e) *(UInt32 *)e = 0; fprintf(stderr, "[cps] aeCheckinApp: the Apple event port is 0x%x\n", p); } }   /* 10.6: -600 */
     fprintf(stderr, "[cps] aeCheckinApp(psn %lx.%lx, 0x%lx, name, 0x%lx, out=0x%lx) = 0x%lx  out=%lx\n",
         a ? ((unsigned long *)a)[0] : 0, a ? ((unsigned long *)a)[1] : 0, b, d, e, r, e ? *(unsigned long *)e : 0);
     if (c) { char t[256] = ""; CFStringGetCString((CFStringRef)c, t, sizeof t, kCFStringEncodingUTF8); fprintf(stderr, "[cps]   name \"%s\"\n", t); }
@@ -1678,7 +2477,11 @@ static void cl_log_evt(const char *src, const unsigned char *rec)
 }
 /* Pull everything pending from TBE's own connection and from the process's default connection (where 10.5
    routes keyboard, mouse-up/drag and process notifications), merge by timestamp (+0x18), and queue it. */
-static void cl_gather(long cid, long len)
+static pthread_mutex_t cl_gather_m = PTHREAD_MUTEX_INITIALIZER;
+static void cl_gather1(long cid, long len);
+static void cl_gather(long cid, long len) { pthread_mutex_lock(&cl_gather_m); cl_gather1(cid, len); pthread_mutex_unlock(&cl_gather_m); }
+static void cl_ol_event(const unsigned char *rec);
+static void cl_gather1(long cid, long len)
 {
     static unsigned char tmp[64][0xac]; int nt = 0, i, j, k; long dcid = 0;
     static int fwd = -1;
@@ -1690,6 +2493,7 @@ static void cl_gather(long cid, long len)
         while (nt < 64) {
             memset(tmp[nt], 0, 0xac);
             if (CGSGetNextEventRecord(c2, tmp[nt], len) != 0 || *(UInt32 *)(tmp[nt] + 8) == 0) break;
+            cl_awake();
             {   /* Mouse events that 10.5 routes to the default connection (mouse-up, drags, moves) carry that
                    connection's window number (+0x2c, +0x64), not the TBE window the mouse went down in. Mac OS 9
                    then never sees the button come up in the window it is tracking - menus (the Apple menu, sticky
@@ -1702,10 +2506,11 @@ static void cl_gather(long cid, long len)
             {   /* 10.4 gives a mouse-down and its mouse-up the same event number (+0x6c) and click count (+0x70); 10.5
                    can leave them 0 (seen with posted events). Pair them up. */
                 static UInt32 num = 1, d_num, d_clicks; UInt32 *q = (UInt32 *)tmp[nt], t = q[2];
-                if (t == 1 || t == 3 || t == 25) { if (!q[0x6c / 4]) q[0x6c / 4] = ++num; if (!q[0x70 / 4]) q[0x70 / 4] = 1; d_num = q[0x6c / 4]; d_clicks = q[0x70 / 4]; }
+                if ((t >= 1 && t <= 7) || (t >= 25 && t <= 27)) q[0x24 / 4] &= cfg_get("CLASSICUS_KEEP_FLAGS") ? ~0UL : 0xffff0000UL;
+                if (t == 1 || t == 3 || t == 25) { if (!q[0x6c / 4] || (q[0x6c / 4] == d_num && !cfg_get("CLASSICUS_KEEP_NUM"))) { if (++num == d_num) num++; q[0x6c / 4] = num; } if (!q[0x70 / 4]) q[0x70 / 4] = 1; d_num = q[0x6c / 4]; d_clicks = q[0x70 / 4]; }
                 else if ((t == 2 || t == 4 || t == 26) && d_num) { q[0x6c / 4] = d_num; if (!q[0x70 / 4]) q[0x70 / 4] = d_clicks; }
             }
-            cl_log_evt(k ? "dflt" : "tbe", tmp[nt]);
+            cl_log_evt(k ? "dflt" : "tbe", tmp[nt]); cl_ol_event(tmp[nt]);
             nt++;
         }
     }
@@ -1730,6 +2535,14 @@ static long cl_CGSGetNextEventRecordFromMessage(long a,long b,long c,long d,long
     if (mh && (unsigned long)mh > 0x1000) {
         if (mh->msgh_id == CL_POKE_ID) cl_poke_pending = 0;
         else if (!cl_evt_port && mh->msgh_local_port) { cl_evt_port = mh->msgh_local_port; fprintf(stderr, "[synth] event port %x (msg id %d)\n", cl_evt_port, mh->msgh_id); }
+    }
+    if (cl_tiger()) {     /* as they come. 0x15, 2: which application is in front now */
+        long r; const unsigned char *q = (const unsigned char *)c;
+        if (mh && (unsigned long)mh > 0x1000 && mh->msgh_id == CL_POKE_ID) { if (c && !cl_synth_pop((void *)c)) memset((void *)c, 0, d > 0xac ? 0xac : d); return 0; }     /* ours */
+        r = CGSGetNextEventRecordFromMessage(a,b,c,d,e,f,g,h);
+        if (r == 0 && c && *(UInt32 *)(q + 8)) { UInt32 t = *(UInt32 *)(q + 8), low = *(UInt32 *)(q + 0x74);
+            cl_awake(); if (t == 0x15 && *(UInt16 *)(q + 0x6c) == 2) { cl_tiger_front(low); } cl_ol_event(q); }
+        return r;
     }
     if (!merge) {
         long r = CGSGetNextEventRecordFromMessage(a,b,c,d,e,f,g,h);
@@ -1788,7 +2601,7 @@ extern long CGSSetClassicBufferingMode(long,long,long,long,long,long,long,long);
 static long cl_CGSSetClassicBufferingMode(long a,long b,long c,long d,long e,long f,long g,long h)
 {
     static int skip = -1; long r;
-    if (skip < 0) { const char *v = cfg_get("CLASSICUS_NO_SERVER_CLASSIC"); SInt32 gv = 0; Gestalt(gestaltSystemVersion, &gv); skip = v ? atoi(v) : (gv >= 0x1050); }
+    if (skip < 0) { const char *v = cfg_get("CLASSICUS_NO_SERVER_CLASSIC"); SInt32 gv = 0; Gestalt(gestaltSystemVersion, &gv); skip = v ? atoi(v) : cl_own_gfx(); }
     r = skip ? 0 : CGSSetClassicBufferingMode(a,b,c,d,e,f,g,h);
     if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] CGSSetClassicBufferingMode(%lx, %ld) = %ld%s\n", a, b, r, skip ? " (not sent to the window server)" : "");
     return r;
@@ -1803,6 +2616,7 @@ static long cl_CGSSetClassicWindowFlushMode(long a,long b,long c,long d,long e,l
 {
     long r = CGSSetClassicWindowFlushMode(a,b,c,d,e,f,g,h);
     const char *v = cfg_get("CLASSICUS_FORCE_FLUSHMODE");
+    if (cl_host_104() || (cl_tiger() && cl_own_gfx())) { cl_leopard_gfx = 1; fprintf(stderr, "[gfx] CGSSetClassicWindowFlushMode(%ld) = %ld on 10.4: Classicus draws\n", a, r); return 0; }
     if (r == 1010 && (!v || atoi(v))) {
         unsigned char *fn = (unsigned char *)CGSSetClassicWindowFlushMode; UInt32 *ins = (UInt32 *)fn;
         /* expect: mfspr r0,lr ; bcl 20,31,+4 ; mfspr r10,lr ; mtspr lr,r0 ; addis r2,r10,HI ; lbz r0,LO(r2) */
@@ -1844,13 +2658,14 @@ extern long CGSGetDisplayPixelEncoding(long disp, char *out);
 extern long CGSSetDisplayPalette(long disp, void *pal);
 extern CGDeviceColor CGSPaletteGetColorAtIndex(void *pal, int i);
 extern long CGSRegisterNotifyProc(void (*proc)(int, void *, unsigned, void *), int type, void *arg);
-struct cl_dmode { long id, w, h, bpp, hz; };
+struct cl_dmode { long id, w, h, bpp, hz, rid; };      /* id: what Mac OS 9's side calls it (its place in the list), rid: the window server */
 /* What Mac OS 9 knows about a display. Each has its own framebuffer, row size, depth, modes and palette. */
 struct cl_disp {
     long id; int used;
     void *base; long rowbytes, depth; size_t size; void *shadow;   /* Mac OS 9's framebuffer (depth: CGSGetDisplayDepth's code) */
-    struct cl_dmode dm[256]; int ndm;
+    struct cl_dmode dm[1024]; int ndm;
     volatile int vdepth;                       /* bytes per pixel Mac OS 9 sees, 0 = the real ones */
+    volatile int vbits;                        /* 1, 2 or 4: several pixels in a byte (vdepth is 1 then); else 0 */
     volatile long vmode, vreal, vw;            /* the mode Mac OS 9 thinks is on, the real one behind it, its width */
     int vpend, vnoop; struct cl_dmode vnew; long vnewreal;
     UInt32 lut[256]; volatile int lut_dirty;
@@ -1875,18 +2690,74 @@ static CGRect cl_all_displays(void)
 static int cl_vcfgreal, cl_vbusy;
 static void (*cl_np[2])(int, void *, unsigned, void *); static void *cl_npa[2];
 static int cl_is_105(void);
-static int cl_vd_on(void) { static int on = -1; if (on < 0) { const char *v = cfg_get("CLASSICUS_VIRTUAL_DEPTH"); on = cl_is_105() && !(v && !atoi(v)); } return on; }
+static int cl_vd_on(void) { static int on = -1; if (on < 0) { const char *v = cfg_get("CLASSICUS_VIRTUAL_DEPTH"); on = cl_own_gfx() && !(v && !atoi(v)); } return on; }
 static long cl_CGSRegisterNotifyProc(void (*proc)(int, void *, unsigned, void *), int type, void *arg)
 { if (type == 100 || type == 101) { cl_np[type - 100] = proc; cl_npa[type - 100] = arg; } return CGSRegisterNotifyProc(proc, type, arg); }
 DYLD_INTERPOSE(cl_CGSRegisterNotifyProc, CGSRegisterNotifyProc)
+static struct cl_dmode *cl_dm_rid(struct cl_disp *D, long id) { int i, b = -1; for (i = 0; i < D->ndm; i++) if (D->dm[i].rid == id && D->dm[i].bpp >= 8 && (b < 0 || D->dm[i].bpp > D->dm[b].bpp)) b = i; return b < 0 ? 0 : &D->dm[b]; }
 static struct cl_dmode *cl_dm_id(struct cl_disp *D, long id) { int i; for (i = 0; i < D->ndm; i++) if (D->dm[i].id == id) return &D->dm[i]; return 0; }
+/* 16 and 4 colours, and black and white. No Mac OS X display has them, but some old programs want just that. TruBlueEnvironment makes its
+   list from what the window server offers: add these to every resolution that has 256 colours, next to it (it numbers the resolutions in the
+   order of the list). Mac OS 9 draws into its framebuffer as it does with 256 colours, and cl_own_flush_locked unpacks it. Its Display
+   Manager wants the depth modes in this order: 0x80 black and white, 4, 16, 256 colours, thousands, 0x85 millions (without them, 0x80 is 256 colours). CLASSICUS_LOW_DEPTHS=0: without. */
+extern long CGSGetNumberOfDisplayModes(long disp, long *n);
+static struct { long disp; int n; struct { short real, bits; } e[512]; } cl_vl[CL_NDISP];
+static int cl_low_on(void) { static int on = -1; if (on < 0) { const char *v = cfg_get("CLASSICUS_LOW_DEPTHS"); on = cl_vd_on() && !(v && !atoi(v)); } return on; }
+static int cl_rowbytes(long w, int bits) { return (int)(((w * bits + 7) / 8 + 31) & ~31); }
+static long cl_CGSGetNumberOfDisplayModes(long disp, long *n)
+{
+    long r = CGSGetNumberOfDisplayModes(disp, n), i, d[0x21], w = 0, h = 0, hz = 0, real = *n; int k, m = 0, at8 = -1, at32 = -1, has16 = 0;
+    if (r || !cl_low_on() || real > 300) return r;
+    for (k = 0; k < CL_NDISP && cl_vl[k].disp && cl_vl[k].disp != disp; k++) ;
+    if (k == CL_NDISP) return r;
+    for (i = 0; i <= real; i++) {
+        memset(d, 0, sizeof d); if (i < real && CGSGetDisplayModeDescriptionOfLength(disp, i, d, sizeof d)) continue;
+        if (i == real || (i && (d[2] != w || d[3] != h || d[9] != hz))) {      /* the end of a resolution */
+            /* The display of a virtual Mac has millions of colours and nothing else: thousands and 256 colours are added, too. */
+            int b; if (at32 >= 0) for (b = at8 >= 0 ? 4 : has16 ? 8 : 16; b && m < 510; b >>= 1) { cl_vl[k].e[m].real = at8 >= 0 ? at8 : at32; cl_vl[k].e[m++].bits = b; }
+            at8 = at32 = -1; has16 = 0;
+        }
+        if (i == real || m >= 510) continue;
+        w = d[2]; h = d[3]; hz = d[9]; if (d[6] == 8) at8 = i; if (d[6] == 16) has16 = 1; if (d[6] == 32) at32 = i;
+        cl_vl[k].e[m].real = i; cl_vl[k].e[m++].bits = 0;
+    }
+    cl_vl[k].disp = disp; cl_vl[k].n = m; *n = m; return r;
+}
+DYLD_INTERPOSE(cl_CGSGetNumberOfDisplayModes, CGSGetNumberOfDisplayModes)
+/* TruBlueEnvironment's own records: a display has 0x84 bytes (0x0c its place, 0x20 bits per pixel now, 0x70 number of modes, 0x74 the modes of 0x94 bytes: 4 depth mode, 0x24 bits per pixel) */
+static char *cl_tbe_displays(int *n) { char *s = *(char **)0x5e0a3530; if (!s) return 0; *n = *(int *)(s + 0x14); if (*n < 0 || *n > 20) *n = 0; return *(char **)(s + 0x10); }
+static void cl_low_codes(long disp)
+{
+    int n = 0, i, k; char *t = cl_low_on() ? cl_tbe_displays(&n) : 0; if (!t) return;
+    for (i = 0; i < n; i++, t += 0x84) if (*(long *)t == disp && *(char **)(t + 0x74)) for (k = 0; k < *(int *)(t + 0x70); k++) {
+        char *m = *(char **)(t + 0x74) + 0x94 * k; int b = *(int *)(m + 0x24); *(int *)(m + 4) = b == 1 ? 0x80 : b == 2 ? 0x81 : b == 4 ? 0x82 : b == 8 ? 0x83 : b == 32 ? 0x85 : 0x84; }
+}
+extern long CGSNewRegionWithRect(const CGRect *r, long *out);
+static long cl_CGSNewRegionWithRect(const CGRect *r, long *reg)       /* it calls this right after noting the depth of a display */
+{
+    int n = 0, i; char *t = cl_low_on() ? cl_tbe_displays(&n) : 0;
+    for (i = 0; t && i < n; i++) if ((char *)r == t + 0x84 * i + 0xc) { int b = cl_disp_for(*(long *)(t + 0x84 * i))->vbits; if (b) *(int *)(t + 0x84 * i + 0x20) = b; }
+    return CGSNewRegionWithRect(r, reg);
+}
+DYLD_INTERPOSE(cl_CGSNewRegionWithRect, CGSNewRegionWithRect)
 static long cl_CGSGetDisplayModeDescriptionOfLength(long disp, long i, long *d, long len)
 {
-    long r = CGSGetDisplayModeDescriptionOfLength(disp, i, d, len);
+    long r, vi = -1, rid; int k, b = 0;
+    for (k = 0; k < CL_NDISP && cl_vl[k].disp != disp; k++) ;
+    if (cl_low_on() && k < CL_NDISP && i >= 0 && i < cl_vl[k].n) { vi = i; b = cl_vl[k].e[i].bits; i = cl_vl[k].e[i].real; }
+    r = CGSGetDisplayModeDescriptionOfLength(disp, i, d, len);
+    rid = r == 0 && len >= 4 ? d[0] : 0; if (r == 0 && vi >= 0 && len >= 4) d[0] = vi;      /* TruBlueEnvironment takes a mode's place in the list for its number */
+    if (r == 0 && b && len >= 0x28) {
+        if (d[6] == 32 && len >= 0x70) {     /* as a real mode says it: kind of depth, bits of a colour, the pixel's layout */
+            memset(d + 0xc, 0, 0x40); d[4] = b == 16 ? 3 : 2; d[7] = b == 16 ? 5 : 2;
+            strcpy((char *)(d + 0xc), b == 16 ? "-RRRRRGGGGGBBBBB" : "PPPPPPPP");
+        }
+        d[5] = cl_rowbytes(d[2], b); d[6] = b;
+    }
     if (r == 0 && len >= 0x28) {
         struct cl_disp *D = cl_disp_for(disp); struct cl_dmode *m = cl_dm_id(D, d[0]);
-        if (!m && D->ndm < 256) m = &D->dm[D->ndm++];
-        if (m) { m->id = d[0]; m->w = d[2]; m->h = d[3]; m->bpp = d[6]; m->hz = d[9]; }
+        if (!m && D->ndm < 1024) m = &D->dm[D->ndm++];
+        if (m) { m->id = d[0]; m->w = d[2]; m->h = d[3]; m->bpp = d[6]; m->hz = d[9]; m->rid = rid; }
     }
     return r;
 }
@@ -1894,24 +2765,30 @@ DYLD_INTERPOSE(cl_CGSGetDisplayModeDescriptionOfLength, CGSGetDisplayModeDescrip
 static long cl_CGSGetCurrentDisplayMode(long disp, long *mode)
 {
     long r = CGSGetCurrentDisplayMode(disp, mode);
-    struct cl_disp *D = cl_disp_for(disp);
+    struct cl_disp *D = cl_disp_for(disp); cl_low_codes(disp);
     if (r == 0 && mode && D->vdepth) {
         if (*mode == D->vreal) *mode = D->vmode;
-        else if (!cl_vbusy) { fprintf(stderr, "[gfx] display %lx was changed from outside: Mac OS 9 follows\n", disp); D->vdepth = 0; }
+        else if (!cl_vbusy) { fprintf(stderr, "[gfx] display %lx was changed from outside: Mac OS 9 follows\n", disp); D->vdepth = D->vbits = 0; }
     }
+    if (r == 0 && mode && !(D->vdepth && *mode == D->vmode)) { struct cl_dmode *m = cl_dm_rid(D, *mode); if (m) *mode = m->id; }
     return r;
 }
 DYLD_INTERPOSE(cl_CGSGetCurrentDisplayMode, CGSGetCurrentDisplayMode)
 static long cl_CGSConfigureDisplayMode(void *cfg, long disp, long mode)
 {
     struct cl_disp *D = cl_disp_for(disp); struct cl_dmode *m = cl_dm_id(D, mode); long cur = -1, real = 0, r; int i;
-    if (!cl_vd_on() || !m || CGSGetCurrentDisplayMode(disp, &cur)) { cl_vcfgreal = 1; return CGSConfigureDisplayMode(cfg, disp, mode); }
-    if (m->bpp == 32) real = mode;
+    cl_mode_note(disp); cl_mode_time = cl_now();
+    if (!cl_vd_on() || !m || CGSGetCurrentDisplayMode(disp, &cur)) {
+        cl_vcfgreal = 1; r = CGSConfigureDisplayMode(cfg, disp, m ? m->rid : mode);
+        fprintf(stderr, "[gfx] Mac OS 9 asks for display %lx mode %ld: passed on = %ld (virtual %d, known %d of %d, now %ld)\n", disp, mode, r, cl_vd_on(), m != 0, D->ndm, cur);
+        return r;
+    }
+    if (m->bpp == 32) real = m->rid;
     else {
-        for (i = 0; i < D->ndm && !real; i++) if (D->dm[i].id == cur && D->dm[i].bpp == 32 && D->dm[i].w == m->w && D->dm[i].h == m->h) real = cur;
-        for (i = 0; i < D->ndm && !real; i++) if (D->dm[i].bpp == 32 && D->dm[i].w == m->w && D->dm[i].h == m->h && D->dm[i].hz == m->hz) real = D->dm[i].id;
-        for (i = 0; i < D->ndm && !real; i++) if (D->dm[i].bpp == 32 && D->dm[i].w == m->w && D->dm[i].h == m->h) real = D->dm[i].id;
-        if (!real) { cl_vcfgreal = 1; return CGSConfigureDisplayMode(cfg, disp, mode); }
+        for (i = 0; i < D->ndm && !real; i++) if (D->dm[i].rid == cur && D->dm[i].bpp == 32 && D->dm[i].w == m->w && D->dm[i].h == m->h) real = cur;
+        for (i = 0; i < D->ndm && !real; i++) if (D->dm[i].bpp == 32 && D->dm[i].w == m->w && D->dm[i].h == m->h && D->dm[i].hz == m->hz) real = D->dm[i].rid;
+        for (i = 0; i < D->ndm && !real; i++) if (D->dm[i].bpp == 32 && D->dm[i].w == m->w && D->dm[i].h == m->h) real = D->dm[i].rid;
+        if (!real && m->bpp < 8) return 1001; if (!real) { cl_vcfgreal = 1; return CGSConfigureDisplayMode(cfg, disp, m->rid); }
     }
     D->vpend = 1; D->vnew = *m; D->vnewreal = real;
     fprintf(stderr, "[gfx] Mac OS 9 asks for display %lx: %ldx%ld, %ld bits (mode %ld): real mode %ld%s\n", disp, m->w, m->h, m->bpp, mode, real, real == cur ? ", already on" : "");
@@ -1922,27 +2799,94 @@ static long cl_CGSConfigureDisplayMode(void *cfg, long disp, long mode)
 DYLD_INTERPOSE(cl_CGSConfigureDisplayMode, CGSConfigureDisplayMode)
 static long cl_CGSConfigureDisplayOrigin(void *cfg, long disp, long x, long y) { cl_vcfgreal = 1; return CGSConfigureDisplayOrigin(cfg, disp, x, y); }
 DYLD_INTERPOSE(cl_CGSConfigureDisplayOrigin, CGSConfigureDisplayOrigin)
-static void *cl_notify_thread(void *arg)   /* nothing changed for the window server, so tell TBE ourselves */
-{ int i; usleep(20000); for (i = 0; i < 2; i++) { if (cl_np[i]) cl_np[i](100 + i, 0, 0, cl_npa[i]); usleep(20000); } return 0; }
+/* Nothing changed for the window server, so tell TBE ourselves. Its state (0x1b4 of its record): 0 nothing going on, 1 Mac OS 9 is changing a display
+   and waits for the news, 2 Mac OS 9 has been told of a change and hasn't looked yet. */
+static int cl_disp_state(void) { char *t = ((char *(*)(void))0x5e056c0c)(); return t ? *(volatile int *)(t + 0x1b4) : 0; }
+static pthread_mutex_t cl_note_turn = PTHREAD_MUTEX_INITIALIZER;
+static void cl_note_displays(void) { int i; for (i = 0; i < 2; i++) { usleep(20000); if (cl_np[i]) cl_np[i](100 + i, 0, 0, cl_npa[i]); } }
+static void *cl_notify_thread(void *arg)   /* the answer to a change of Mac OS 9's own that needed nothing from the window server */
+{ pthread_mutex_lock(&cl_note_turn); cl_note_displays(); pthread_mutex_unlock(&cl_note_turn); return 0; }
 static pthread_mutex_t cl_flm = PTHREAD_MUTEX_INITIALIZER;
 static void cl_fb_clear(struct cl_disp *D, int depth);
+static int cl_user_bits = 32;      /* the number of colours the user has chosen for Mac OS 9, in bits per pixel */
+static void cl_std_colors(struct cl_disp *D, int bits)      /* Mac OS 9's standard colours, until it or a program sets others */
+{
+    static const UInt32 c16[16] = { 0xffffff, 0xfcf305, 0xff6402, 0xdd0806, 0xf20884, 0x4600a5, 0x0000d4, 0x02abea, 0x1fb714, 0x006411, 0x562c05, 0x90713a, 0xc0c0c0, 0x808080, 0x404040, 0 };
+    static const unsigned char ramp[10] = { 0xee, 0xdd, 0xbb, 0xaa, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11 }; int i;
+    if (bits == 4) memcpy(D->lut, c16, sizeof c16);
+    else if (bits < 4) for (i = 0; i < 1 << bits; i++) D->lut[i] = 0x10101 * (255 - 255 * i / ((1 << bits) - 1));
+    else if (bits == 8) {
+        for (i = 0; i < 215; i++) D->lut[i] = (UInt32)(5 - i / 36) * 0x33 << 16 | (UInt32)(5 - i / 6 % 6) * 0x33 << 8 | (UInt32)(5 - i % 6) * 0x33;
+        for (i = 0; i < 10; i++) { D->lut[215 + i] = (UInt32)ramp[i] << 16; D->lut[225 + i] = (UInt32)ramp[i] << 8; D->lut[235 + i] = ramp[i]; D->lut[245 + i] = 0x10101 * ramp[i]; }
+        D->lut[255] = 0;
+    }
+}
+static int cl_set_bits(struct cl_disp *D, int bits)      /* seen by Mac OS 9 only. 1: a change */
+{
+    long cur = 0; struct cl_dmode *r, *t = 0; int i;
+    if (!cl_vd_on() || (D->vbits ? D->vbits : D->vdepth ? D->vdepth * 8 : 32) == bits || CGSGetCurrentDisplayMode(D->id, &cur) || !(r = cl_dm_rid(D, cur)) || r->bpp != 32) return 0;
+    if (bits != 32) for (i = 0; i < D->ndm; i++) if (D->dm[i].bpp == bits && D->dm[i].w == r->w && D->dm[i].h == r->h && (!t || D->dm[i].hz == r->hz)) t = &D->dm[i];
+    if (bits != 32 && !t) { fprintf(stderr, "[gfx] display %lx has no mode with %d bits for %ldx%ld (%d modes)\n", D->id, bits, r->w, r->h, D->ndm); return 0; }
+    pthread_mutex_lock(&cl_flm);
+    D->vmode = t ? t->id : r->id; D->vreal = cur; D->vw = r->w; D->vdepth = !t ? 0 : bits < 8 ? 1 : bits / 8; D->vbits = t && bits < 8 ? bits : 0; cl_fb_clear(D, !t ? 4 : bits < 8 ? 1 : bits / 8); if (t) cl_std_colors(D, bits);
+    pthread_mutex_unlock(&cl_flm);
+    fprintf(stderr, "[gfx] display %lx: %d bits for Mac OS 9\n", D->id, bits); return 1;
+}
+/* The user's number of colours for the displays that are marked. In a thread of its own, one at a time, and only while TBE has nothing else going on with
+   the displays: a change in the middle of another one made TBE and Mac OS 9 wait for each other for ever, or use a list of displays that was gone. */
+static struct { volatile int run, again; volatile char d[CL_NDISP]; } cl_recolor; static pthread_mutex_t cl_recolor_m = PTHREAD_MUTEX_INITIALIZER;
+static void *cl_recolor_thread(void *arg)
+{
+    int i, k, n, changed;
+    for (;;) {
+        changed = 0; for (k = 0; k < 1000 && cl_disp_state(); k++) usleep(10000);
+        pthread_mutex_lock(&cl_note_turn);
+        if (!cl_disp_state() || k == 1000) {
+            pthread_mutex_lock(&cl_recolor_m); cl_recolor.again = 0; pthread_mutex_unlock(&cl_recolor_m);
+            for (n = i = 0; i < CL_NDISP; i++) if (cl_recolor.d[i]) { cl_recolor.d[i] = 0; if (cl_disps[i].used && CGDisplayIsActive((CGDirectDisplayID)cl_disps[i].id)) n += cl_set_bits(&cl_disps[i], cl_user_bits); }
+            if (n) cl_note_displays();
+            changed = n;
+            if (k == 1000) fprintf(stderr, "[gfx] Mac OS 9 hasn't finished with the displays (%d)\n", cl_disp_state());
+        }
+        pthread_mutex_unlock(&cl_note_turn);
+        /* Mac OS 9 then tells its programs, which draw everything again. Several changes a second were too many of these messages: the Finder ran out of
+           memory and never came to rest. So the next one waits a little, and only the last wish counts. */
+        if (changed) { for (k = 0; k < 1000 && cl_disp_state(); k++) usleep(10000); usleep(800000); }
+        pthread_mutex_lock(&cl_recolor_m); for (k = i = 0; i < CL_NDISP; i++) k |= cl_recolor.d[i];
+        if (!cl_recolor.again && !k) { cl_recolor.run = 0; pthread_mutex_unlock(&cl_recolor_m); return 0; }
+        pthread_mutex_unlock(&cl_recolor_m);
+    }
+}
+static void cl_recolor_go(void)
+{
+    pthread_t t; pthread_mutex_lock(&cl_recolor_m); cl_recolor.again = 1;
+    if (!cl_recolor.run && !pthread_create(&t, 0, cl_recolor_thread, 0)) { cl_recolor.run = 1; pthread_detach(t); }
+    pthread_mutex_unlock(&cl_recolor_m);
+}
+static void cl_colors(int bits)
+{
+    int i; if (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) bits = 32;
+    cl_user_bits = bits; cl_colors_file(bits); cl_mode_time = cl_now(); for (i = 0; i < CL_NDISP; i++) cl_recolor.d[i] = 1; cl_recolor_go();
+}
+static void cl_follow_outside(long disp)     /* a program's number of colours, seen by Mac OS 9 only: back to the user's */
+{ cl_recolor.d[cl_disp_for(disp) - cl_disps] = 1; cl_recolor_go(); }
 static long cl_CGSCompleteDisplayConfiguration(void *cfg)
 {
-    long r; int i, vn = 0, noop; struct { int d; long m, r, w; } o[CL_NDISP];
+    long r; int i, vn = 0, noop; struct { int d, b; long m, r, w; } o[CL_NDISP];
     for (i = 0; i < CL_NDISP; i++) if (cl_disps[i].vnoop) vn = 1;
     noop = vn && !cl_vcfgreal; cl_vbusy = 1;
     pthread_mutex_lock(&cl_flm);
     for (i = 0; i < CL_NDISP; i++) {
-        struct cl_disp *D = &cl_disps[i]; o[i].d = D->vdepth; o[i].m = D->vmode; o[i].r = D->vreal; o[i].w = D->vw;
+        struct cl_disp *D = &cl_disps[i]; o[i].d = D->vdepth; o[i].b = D->vbits; o[i].m = D->vmode; o[i].r = D->vreal; o[i].w = D->vw;
         if (!D->vpend) continue;
-        D->vmode = D->vnew.id; D->vreal = D->vnewreal; D->vw = D->vnew.w; D->vdepth = D->vnew.bpp == 32 ? 0 : D->vnew.bpp / 8;
-        cl_fb_clear(D, D->vnew.bpp / 8);
+        D->vmode = D->vnew.id; D->vreal = D->vnewreal; D->vw = D->vnew.w; D->vdepth = D->vnew.bpp == 32 ? 0 : D->vnew.bpp < 8 ? 1 : D->vnew.bpp / 8; D->vbits = D->vnew.bpp < 8 ? D->vnew.bpp : 0;
+        cl_fb_clear(D, D->vnew.bpp < 8 ? 1 : D->vnew.bpp / 8);
     }
     pthread_mutex_unlock(&cl_flm);
     r = noop ? CGSCancelDisplayConfiguration(cfg) : CGSCompleteDisplayConfiguration(cfg);
     for (i = 0; i < CL_NDISP; i++) {
         struct cl_disp *D = &cl_disps[i];
-        if (r && !noop && D->vpend) { D->vdepth = o[i].d; D->vmode = o[i].m; D->vreal = o[i].r; D->vw = o[i].w; }
+        if (r && !noop && D->vpend) { D->vdepth = o[i].d; D->vbits = o[i].b; D->vmode = o[i].m; D->vreal = o[i].r; D->vw = o[i].w; }
         D->vpend = D->vnoop = 0;
     }
     if (noop) { pthread_t t; r = 0; if (pthread_create(&t, 0, cl_notify_thread, 0) == 0) pthread_detach(t); }
@@ -1969,7 +2913,7 @@ DYLD_INTERPOSE(cl_CGPaletteCreateWithDisplay, CGPaletteCreateWithDisplay)
 static UInt32 cl_c8(float f) { return f <= 0 ? 0 : f >= 1 ? 255 : (UInt32)(f * 255 + 0.5f); }
 static long cl_CGSSetDisplayPalette(long disp, void *pal)
 {
-    int i, ch = 0; struct cl_disp *D = cl_disp_for(disp);
+    int i, ch = 0; struct cl_disp *D = cl_disp_for(disp); if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] palette for display %lx\n", disp);
     if (pal) for (i = 0; i < 256; i++) {
         CGDeviceColor c = CGSPaletteGetColorAtIndex(pal, i); UInt32 v = cl_c8(c.red) << 16 | cl_c8(c.green) << 8 | cl_c8(c.blue);
         if (v != D->lut[i]) { D->lut[i] = v; ch = 1; }
@@ -1980,14 +2924,28 @@ static long cl_CGSSetDisplayPalette(long disp, void *pal)
 DYLD_INTERPOSE(cl_CGSSetDisplayPalette, CGSSetDisplayPalette)
 static void *cl_fb_base_ext(void) { return cl_disp_for((long)CGMainDisplayID())->base; }
 static int cl_lut_dirty_ext(void) { int i, d = 0; for (i = 0; i < CL_NDISP; i++) if (cl_disps[i].lut_dirty) { d = 1; cl_disps[i].lut_dirty = 0; } return d; }
+/* Mac OS 9 may have drawn its menu bar again after the full-screen program painted its window, and the program doesn't know that it should
+   paint there again: if there is one plain colour below, it goes on to the top */
+static void cl_cover_clean(int w, int h)
+{
+    struct cl_disp *D = cl_disp_for((long)CGMainDisplayID()); int b = D->depth == 4 ? 4 : D->depth == 3 ? 2 : D->depth == 2 || D->depth == 1 ? 1 : 0, y; char *p = D->base;
+    if (D->vbits || !p || !b || D->rowbytes < w * b || (size_t)(D->rowbytes * (h + 3)) > D->size) return;
+    p += D->rowbytes * h; if (memcmp(p, p + b, (w - 1) * b) || memcmp(p, p + 2 * D->rowbytes, w * b)) return;
+    for (y = 0; y < h; y++) memcpy((char *)D->base + D->rowbytes * y, p, w * b);
+}
 static void cl_fb_clear(struct cl_disp *D, int depth) { D->depth = 0; /* no flush until TBE has asked for the new one */ if (D->base && D->size) memset(D->base, depth == 1 ? 0 : 0xff, D->size); }   /* white */
 struct cl_wctx { long wid; CGContextRef ctx; };
 static struct cl_wctx cl_wctx[64];
+static CGColorSpaceRef cl_disp_cs(long id);
 static CGContextRef cl_window_ctx(long cid, long wid)
 {
     int i, fr = -1;
     for (i = 0; i < 64; i++) { if (cl_wctx[i].wid == wid && cl_wctx[i].ctx) return cl_wctx[i].ctx; if (fr < 0 && !cl_wctx[i].ctx) fr = i; }
     if (fr < 0) { fr = 0; CGContextRelease(cl_wctx[0].ctx); cl_wctx[0].ctx = 0; }
+    {   /* its colours are the display's: nothing to convert */
+        static long (*scs)(long, long, CGColorSpaceRef); static int looked; if (!looked) { looked = 1; if (dlsym(RTLD_DEFAULT, "classicus_picture_diff")) scs = (long (*)(long, long, CGColorSpaceRef))dlsym(RTLD_DEFAULT, "CGSSetWindowColorSpace"); }
+        if (scs) { CGColorSpaceRef c = cl_disp_cs((long)CGMainDisplayID()); long e = scs(cid, wid, c); if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] colour space of window %lx: %ld\n", wid, e); CGColorSpaceRelease(c); }
+    }
     cl_wctx[fr].ctx = CGWindowContextCreate(cid, wid, 0); cl_wctx[fr].wid = wid;
     return cl_wctx[fr].ctx;
 }
@@ -1998,6 +2956,7 @@ static int cl_is_105(void);
    shape TBE asked for (the "logical" shape), transparent elsewhere. */
 struct cl_ovl { long wid; int level, nrects, active; CGRect rects[64]; };
 static struct cl_ovl cl_ovl[8];
+static void cl_menu_drawn(void); static int cl_menu_logging(void);
 static struct cl_ovl *cl_ovl_find(long wid, int create)
 {
     int i; for (i = 0; i < 8; i++) if (cl_ovl[i].wid == wid && cl_ovl[i].level) return &cl_ovl[i];
@@ -2006,8 +2965,58 @@ static struct cl_ovl *cl_ovl_find(long wid, int create)
     return 0;
 }
 static int cl_own_flush_locked(long cid, CGRect dirty);
+static int cl_disp_dep(struct cl_disp *D, CGRect *b)      /* bytes per pixel and place, or 0 */
+{
+    int dep = D->depth == 4 ? 4 : D->depth == 3 ? 2 : D->depth == 2 || D->depth == 1 ? 1 : 0;
+    if (!D->used || !D->base || D->rowbytes <= 0 || !dep || (D->vdepth && dep != D->vdepth) || !CGDisplayIsActive((CGDirectDisplayID)D->id)) return 0;
+    *b = CGDisplayBounds((CGDirectDisplayID)D->id);
+    if (D->vbits) { if (b->size.width * D->vbits > D->rowbytes * 8) b->size.width = D->rowbytes * 8 / D->vbits; } else
+    if (b->size.width * dep > D->rowbytes) b->size.width = D->rowbytes / dep;
+    if (D->size && b->size.height * D->rowbytes > D->size) b->size.height = D->size / D->rowbytes;
+    return CGRectIsEmpty(*b) ? 0 : dep;
+}
+/* On Intel Macs the engine compares the picture with the one of the last time, much faster than this can draw it.
+   The part of r that has changed; 0: nothing. *all: draw everything */
+static int (*cl_diff)(void *, UInt32, UInt32, UInt32, UInt32 *); static volatile int cl_flush_all;
+static int cl_changed(int di, CGRect r, CGRect *out)
+{
+    struct cl_disp *D = &cl_disps[di]; CGRect b, q; int dep; UInt32 v[4]; if (!(dep = cl_disp_dep(D, &b))) return 0;
+    q = CGRectIntegral(CGRectIntersection(r, b)); if (CGRectIsEmpty(q)) return 0;
+    v[0] = (UInt32)(q.origin.x - b.origin.x) * dep; v[1] = (UInt32)(q.origin.y - b.origin.y); v[2] = v[0] + (UInt32)q.size.width * dep; v[3] = v[1] + (UInt32)q.size.height;
+    if (D->vbits) { int pp = 8 / D->vbits; v[0] /= pp; v[2] = (v[2] + pp - 1) / pp; v[0] &= ~3; v[2] = (v[2] + 3) & ~3;
+        if (cl_diff(D->base, D->rowbytes, ((UInt32)b.size.width + pp - 1) / pp, (UInt32)b.size.height, v) != 1) return 0;
+        *out = CGRectMake(b.origin.x + v[0] * pp, b.origin.y + v[1], (v[2] - v[0]) * pp, v[3] - v[1]); return 1; }
+    v[0] &= ~3; v[2] = (v[2] + 3) & ~3;
+    if (cl_diff(D->base, D->rowbytes, (UInt32)b.size.width * dep, (UInt32)b.size.height, v) != 1) return 0;
+    *out = CGRectMake(b.origin.x + v[0] / dep, b.origin.y + v[1], (v[2] + dep - 1) / dep - v[0] / dep, v[3] - v[1]); return 1;
+}
+static void cl_refresh(int all)     /* now and then, for what was drawn without telling */
+{
+    static int count; int di; CGRect r, w = CGRectMake(-16384, -16384, 32768, 32768);
+    if (!cl_leopard_gfx || !cl_tbe_cid) return;
+    if (!cl_diff || all || ++count % 20 == 0) { cl_own_flush(cl_tbe_cid, w); return; }
+    for (di = 0; di < CL_NDISP; di++) if (cl_changed(di, w, &r)) { cl_draws++; cl_own_flush(cl_tbe_cid, r); }
+}
+static int cl_flush_changed(long cid, CGRect r)     /* what Mac OS 9 has drawn */
+{
+    static int looked; int di, k = 0; CGRect q;
+    if (!looked) { looked = 1; cl_diff = (int (*)(void *, UInt32, UInt32, UInt32, UInt32 *))dlsym(RTLD_DEFAULT, "classicus_picture_diff"); }
+    if (!cl_diff) return cl_own_flush(cid, r);
+    if (cl_flush_all > 0) { cl_flush_all--; k = cl_own_flush(cid, r); if (cl_menu_logging()) fprintf(stderr, "[menu] %.3f flush %d,%d %dx%d\n", cl_now(), (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height); cl_menu_drawn(); return k; }      /* windows have changed */
+    for (di = 0; di < CL_NDISP; di++) if (cl_changed(di, r, &q)) { k += cl_own_flush(cid, q); if (cl_menu_logging()) fprintf(stderr, "[menu] %.3f drawn %d,%d %dx%d\n", cl_now(), (int)q.origin.x, (int)q.origin.y, (int)q.size.width, (int)q.size.height); }
+    if (k) cl_menu_drawn();
+    return k;
+}
 static int cl_own_flush(long cid, CGRect dirty)
 { int k; pthread_mutex_lock(&cl_flm); k = cl_own_flush_locked(cid, dirty); pthread_mutex_unlock(&cl_flm); return k; }
+/* the colour space of the display, so that nothing is converted (slow, above all on Intel Macs) */
+static CGColorSpaceRef cl_disp_cs(long id)
+{
+    static CGColorSpaceRef (*cp)(CGDirectDisplayID); static int looked; CGColorSpaceRef c = 0;
+    if (!looked) { looked = 1; cp = (CGColorSpaceRef (*)(CGDirectDisplayID))dlsym(RTLD_DEFAULT, "CGDisplayCopyColorSpace"); }
+    if (cp && dlsym(RTLD_DEFAULT, "classicus_picture_diff")) c = cp((CGDirectDisplayID)id);
+    return c ? c : CGColorSpaceCreateDeviceRGB();
+}
 static int cl_own_flush_locked(long cid, CGRect dirty)
 {
     long wids[64], n = 0, i; CGColorSpaceRef cs; int drew = 0, di; static UInt32 *conv; static size_t convn;
@@ -2017,6 +3026,7 @@ static int cl_own_flush_locked(long cid, CGRect dirty)
         ddep[di] = 0;
         if (!D->used || !D->base || D->rowbytes <= 0 || !dep || (D->vdepth && dep != D->vdepth) || !CGDisplayIsActive((CGDirectDisplayID)D->id)) continue;
         db[di] = CGDisplayBounds((CGDirectDisplayID)D->id);
+        if (D->vbits) { if (db[di].size.width * D->vbits > D->rowbytes * 8) db[di].size.width = D->rowbytes * 8 / D->vbits; } else
         if (db[di].size.width * dep > D->rowbytes) db[di].size.width = D->rowbytes / dep;
         if (D->size && db[di].size.height * D->rowbytes > D->size) db[di].size.height = D->size / D->rowbytes;
         if (!CGRectIsEmpty(db[di])) { ddep[di] = dep; any = 1; }
@@ -2025,7 +3035,7 @@ static int cl_own_flush_locked(long cid, CGRect dirty)
     { long e = CGSGetWindowList(cid, cid, 64, wids, &n); static int dn; static long lastn = -1;
       if (cfg_get("CLASSICUS_GFX_LOG") && n != lastn && dn++ < 40) { int q; lastn = n; fprintf(stderr, "[gfx] onscreen list(%lx) = %ld n=%ld:", cid, e, n); for (q = 0; q < n && q < 10; q++) fprintf(stderr, " %lx", wids[q]); fprintf(stderr, "\n"); }
       if (e != 0) return 0; }
-    cs = CGColorSpaceCreateDeviceRGB();
+    cs = cl_disp_cs((long)CGMainDisplayID());
     for (i = 0; i < n; i++) for (di = 0; di < CL_NDISP; di++) if (ddep[di]) {   /* a window can lie across two displays */
         struct cl_disp *D = &cl_disps[di]; int dep = ddep[di];
         CGRect wr, in; CGContextRef ctx; CGDataProviderRef dp; CGImageRef im; size_t x0, y0, w, h;
@@ -2046,15 +3056,16 @@ static int cl_own_flush_locked(long cid, CGRect dirty)
         } else {   /* 256 or thousands of colours: convert */
             size_t y, x; if (convn < w * h) { free(conv); convn = w * h; conv = malloc(convn * 4); if (!conv) { convn = 0; continue; } }
             for (y = 0; y < h; y++) {
-                const unsigned char *src = (const unsigned char *)D->base + (y0 + y) * D->rowbytes + x0 * dep; UInt32 *q = conv + y * w;
-                if (dep == 1) for (x = 0; x < w; x++) q[x] = D->lut[src[x]];
+                const unsigned char *src = (const unsigned char *)D->base + (y0 + y) * D->rowbytes + (D->vbits ? 0 : x0 * dep); UInt32 *q = conv + y * w;
+                if (D->vbits) { int bi = D->vbits, m = (1 << bi) - 1, pp = 8 / bi; for (x = 0; x < w; x++) { size_t X = x0 + x; q[x] = D->lut[src[X / pp] >> (8 - bi - X % pp * bi) & m]; } }
+                else if (dep == 1) for (x = 0; x < w; x++) q[x] = D->lut[src[x]];
                 else { const UInt16 *s2 = (const UInt16 *)src; for (x = 0; x < w; x++) { UInt32 v = s2[x], R = v >> 10 & 31, G = v >> 5 & 31, B = v & 31; q[x] = (R << 3 | R >> 2) << 16 | (G << 3 | G >> 2) << 8 | (B << 3 | B >> 2); } }
             }
             dp = CGDataProviderCreateWithData(0, conv, w * h * 4, 0);
             im = CGImageCreate(w, h, 8, 32, w * 4, cs, kCGImageAlphaNoneSkipFirst, dp, 0, false, kCGRenderingIntentDefault);
         }
         CGContextSaveGState(ctx);
-        CGContextSetBlendMode(ctx, (CGBlendMode)17 /* kCGBlendModeCopy, 10.5 */);
+        if (!cl_host_104() && !cl_tiger()) CGContextSetBlendMode(ctx, (CGBlendMode)17 /* kCGBlendModeCopy, 10.5 */);
         CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
         { struct cl_ovl *o = cl_ovl_find(wids[i], 0);
           CGRect dst = CGRectMake(in.origin.x - wr.origin.x, wr.size.height - (in.origin.y - wr.origin.y) - h, w, h);
@@ -2075,6 +3086,138 @@ static int cl_own_flush_locked(long cid, CGRect dirty)
     CGColorSpaceRelease(cs);
     return drew;
 }
+extern long CGSSetWindowOpacity(long cid, long wid, long opaque); extern long CGSSetWindowTags(long,long,long,long,long,long,long,long);
+/* Outlines. While a window is dragged or resized, Mac OS 9 draws its outline over everything, straight into the framebuffer. On
+   10.4 that is the screen. Here only Classic's windows are shown, and the outline ends at their edges. So: keep the picture of
+   the moment the button went down, look for thin lines that have been drawn since, and show the parts outside Classic's windows in a
+   transparent window over everything, for as long as the button is down. CLASSICUS_OUTLINE=0: off, 2: log. */
+struct cl_line { short vert, at, from, to; };      /* in pixels of the display, "to" is behind the end */
+static volatile int cl_ol_down; static int cl_ol_mode = -1; static pthread_mutex_t cl_ol_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { char *was; size_t size; long wid, w, h; CGContextRef ctx; int shown, n, missed; struct cl_line l[32]; } cl_ol[CL_NDISP];
+static void *cl_ol_thread(void *a);
+static void cl_ol_event(const unsigned char *rec)      /* before Mac OS 9 gets it */
+{
+    UInt32 t = *(const UInt32 *)(rec + 8); int di; static int started;
+    if (t == 2) { cl_ol_down = 0; return; }
+    if (t != 1 || !cl_leopard_gfx) return;
+    if (cl_ol_mode < 0) { const char *v = cfg_get("CLASSICUS_OUTLINE"); cl_ol_mode = v ? atoi(v) : 1; }
+    if (!cl_ol_mode) return;
+    { CGEventRef e = CGEventCreate(0); CGPoint p = CGPointMake(0, 100); if (e) { p = CGEventGetLocation(e); CFRelease(e); } if (p.y >= 0 && p.y < 22 && CGRectContainsPoint(CGDisplayBounds(CGMainDisplayID()), p)) return; }      /* a menu */
+    pthread_mutex_lock(&cl_ol_mu);
+    for (di = 0; di < CL_NDISP; di++) {
+        struct cl_disp *D = &cl_disps[di]; CGRect b; size_t n; if (D->vbits || !cl_disp_dep(D, &b)) { cl_ol[di].w = 0; continue; }
+        n = D->rowbytes * (size_t)b.size.height; if (cl_ol[di].size < n) { free(cl_ol[di].was); cl_ol[di].was = malloc(n); cl_ol[di].size = cl_ol[di].was ? n : 0; }
+        cl_ol[di].w = cl_ol[di].was ? (long)b.size.width : 0; cl_ol[di].h = (long)b.size.height; if (cl_ol[di].was) memcpy(cl_ol[di].was, D->base, n);
+    }
+    pthread_mutex_unlock(&cl_ol_mu); cl_ol_down = 1;
+    if (!started) { pthread_t th; started = 1; pthread_create(&th, 0, cl_ol_thread, 0); pthread_detach(th); }
+}
+/* has this pixel been drawn since? */
+#define OLD(x, y) (dep == 4 ? ((volatile UInt32 *)(now + (y) * rb))[x] != ((UInt32 *)(was + (y) * rb))[x] : dep == 2 ? ((volatile UInt16 *)(now + (y) * rb))[x] != ((UInt16 *)(was + (y) * rb))[x] : now[(y) * rb + (x)] != was[(y) * rb + (x)])
+#define OLP(v, at, i) ((v) ? OLD(at, i) : OLD(i, at))
+static int cl_ol_runs(int v, long at, long len, long lim, const char *now, const char *was, long rb, int dep, const CGRect *ex, int nex, CGPoint o, struct cl_line *out, int max, long *ends, int *nends)
+{   /* the lines along a column (v) or a row; dotted ones too */
+    long i, a = -1, last = -9, thin = 0, n = 0, k; int c = 0;
+    if (at < 0 || at >= lim) return 0;
+    for (i = 0; i <= len; i++) {
+        int hit = i < len && OLP(v, at, i);
+        if (hit) { if (a < 0) { a = i; thin = n = 0; } last = i; n++; if ((at < 2 || !OLP(v, at - 2, i)) && (at + 2 >= lim || !OLP(v, at + 2, i))) thin++; }
+        else if (a >= 0 && (i - last > 3 || i == len)) {
+            if (last - a >= 23 && n * 3 >= last - a && thin * 4 >= n * 3) {
+                long p = a, e = last + 1; if (ends && *nends + 2 <= 64) { ends[(*nends)++] = a; ends[(*nends)++] = last; }
+                while (p < e && c < max) {      /* without what Classic's windows show themselves */
+                    long to = e; int in = 0;
+                    for (k = 0; k < nex; k++) { long x0 = (long)(ex[k].origin.x - o.x), y0 = (long)(ex[k].origin.y - o.y), x1 = x0 + (long)ex[k].size.width, y1 = y0 + (long)ex[k].size.height, c0 = v ? x0 : y0, c1 = v ? x1 : y1, s0 = v ? y0 : x0, s1 = v ? y1 : x1;
+                        if (at < c0 || at >= c1) continue; if (p >= s0 && p < s1) { p = s1; in = 1; break; } if (s0 > p && s0 < to) to = s0; }
+                    if (in) continue;
+                    out[c].vert = v; out[c].at = at; out[c].from = p; out[c].to = to; c++; p = to;
+                }
+            }
+            a = -1;
+        }
+    }
+    return c;
+}
+static int cl_ol_find(int di, const CGRect *ex, int nex, struct cl_line *out)
+{
+    struct cl_disp *D = &cl_disps[di]; CGRect b; int dep = cl_disp_dep(D, &b), n = 0, nc = 0, nr = 0, ne = 0, i, k; long w = cl_ol[di].w, h = cl_ol[di].h, x, y, rb = D->rowbytes, col[16], row[24], ends[64];
+    static unsigned char cnt[8192]; static short hx[64]; const char *now, *was = cl_ol[di].was;
+    if (!dep || !w || (long)b.size.width != w || (long)b.size.height != h || w > 8192 || h > 8192 || rb * h > (long)cl_ol[di].size) return 0;
+    now = D->base; memset(cnt, 0, w);
+    for (y = 8; y + 1 < h; y += 16) {     /* columns: two rows in sixteen */
+        long q; for (q = y; q < y + 2; q++) { int m = 0; if (memcmp(now + q * rb, was + q * rb, w * dep) == 0) continue; for (x = 0; x < w && m < 64; x++) if (OLD(x, q)) hx[m++] = x; if (m < 64) while (m) { m--; if (cnt[hx[m]] < 255) cnt[hx[m]]++; } }
+    }
+    for (x = 0; x < w && nc < 16; x++) if (cnt[x] >= 2) col[nc++] = x;
+    for (i = 0; i < nc; i++) n += cl_ol_runs(1, col[i], h, w, now, was, rb, dep, ex, nex, b.origin, out + n, 32 - n, ends, &ne);
+    memset(cnt, 0, h);
+    for (x = 40; x + 1 < w; x += 128) { long q; for (q = x; q < x + 2; q++) { int m = 0; for (y = 0; y < h && m < 32; y++) if (OLD(q, y)) hx[m++] = y; if (m < 32) while (m) { m--; if (cnt[hx[m]] < 255) cnt[hx[m]]++; } } }
+    for (i = 0; i < ne; i++) for (k = -1; k <= 1; k++) if (ends[i] + k >= 0 && ends[i] + k < h) cnt[ends[i] + k] = 2;
+    for (y = 0; y < h && nr < 24; y++) if (cnt[y] >= 2) row[nr++] = y;
+    for (i = 0; i < nr; i++) n += cl_ol_runs(0, row[i], w, h, now, was, rb, dep, ex, nex, b.origin, out + n, 32 - n, 0, 0);
+    return n;
+}
+static void cl_ol_show(int di, const struct cl_line *l, int n)
+{
+    static OSStatus (*neww)(long, int, float, float, long, int *); static int (*mask)(long, long, int); static long own[CL_NDISP][2]; long cid = _CGSDefaultConnection(); int i; CGRect b = CGDisplayBounds((CGDirectDisplayID)cl_disps[di].id); long w = (long)b.size.width, h = (long)b.size.height;
+    if (!n && !cl_ol[di].shown) return;      /* only draw while it is on screen: otherwise it stays behind there (see cl_own_flush_locked) */
+    if (n && cl_ol[di].wid && (own[di][0] != w || own[di][1] != h)) { extern long CGSReleaseWindow(long, long); CGContextRelease(cl_ol[di].ctx); CGSReleaseWindow(cid, cl_ol[di].wid); cl_ol[di].wid = 0; cl_ol[di].ctx = 0; cl_ol[di].n = cl_ol[di].shown = 0; }
+    if (n && !cl_ol[di].wid) {
+        CGRect r = CGRectMake(0, 0, w, h); long reg = 0; int nw = 0; UInt32 tags[2] = { 0x208, 0 };       /* clicks go through it; no shadow */
+        if (!neww) { neww = dlsym(RTLD_DEFAULT, "CGSNewWindow"); mask = dlsym(RTLD_DEFAULT, "CGSSetWindowEventMask"); }
+        if (!neww || CGSNewRegionWithRect(&r, &reg) || !reg) return;
+        i = neww(cid, 2, b.origin.x, b.origin.y, reg, &nw); CGSReleaseRegion(reg); if (i || !nw) return;
+        cl_ol[di].wid = nw; own[di][0] = w; own[di][1] = h; CGSSetWindowOpacity(cid, nw, 0); CGSSetWindowTags(cid, nw, (long)tags, 32, 0, 0, 0, 0); CGSSetWindowLevel(cid, nw, 500, 0, 0, 0, 0, 0); if (mask) mask(cid, nw, 0);
+        cl_ol[di].ctx = CGWindowContextCreate(cid, nw, 0); if (!cl_ol[di].ctx) return; CGContextClearRect(cl_ol[di].ctx, r);
+        if (cl_ol_mode > 1) fprintf(stderr, "[outline] window %x for display %d\n", nw, di);
+    }
+    if (n && !cl_ol[di].shown && cl_ol[di].ctx) { CGSOrderWindow(cid, cl_ol[di].wid, 1, 0, 0, 0, 0, 0); cl_ol[di].shown = 1; }
+    if (cl_ol[di].ctx && (n != cl_ol[di].n || (n && memcmp(l, cl_ol[di].l, n * sizeof *l)))) {
+        CGContextRef c = cl_ol[di].ctx; CGRect r; int k;
+        for (i = 0; i < cl_ol[di].n; i++) { struct cl_line *q = &cl_ol[di].l[i]; r = q->vert ? CGRectMake(q->at, h - q->to, 1, q->to - q->from) : CGRectMake(q->from, h - q->at - 1, q->to - q->from, 1); CGContextClearRect(c, r); }
+        CGContextSetShouldAntialias(c, 0); CGContextSetLineWidth(c, 1);
+        for (k = 0; k < 2; k++) {      /* dark and light dots, to be seen on anything */
+            float dash[2] = { 1, 1 }; if (k) CGContextSetRGBStrokeColor(c, 1, 1, 1, 0.55); else CGContextSetRGBStrokeColor(c, 0, 0, 0, 0.9); CGContextSetLineDash(c, k, dash, 2);
+            for (i = 0; i < n; i++) { const struct cl_line *q = &l[i]; CGContextBeginPath(c);
+                if (q->vert) { CGContextMoveToPoint(c, q->at + 0.5, h - q->to); CGContextAddLineToPoint(c, q->at + 0.5, h - q->from); } else { CGContextMoveToPoint(c, q->from, h - q->at - 0.5); CGContextAddLineToPoint(c, q->to, h - q->at - 0.5); }
+                CGContextStrokePath(c); }
+        }
+        CGContextFlush(c); if (n) memcpy(cl_ol[di].l, l, n * sizeof *l); cl_ol[di].n = n;
+    }
+    if (!n) { CGSOrderWindow(cid, cl_ol[di].wid, 0, 0, 0, 0, 0, 0); cl_ol[di].shown = 0; }
+}
+static void *cl_ol_thread(void *a)
+{
+    for (;;) {
+        int di, nex = 0, i, looks = 0; CGRect ex[80]; long wids[64], n = 0; uint64_t t0;
+        while (!cl_ol_down) usleep(15000);
+        t0 = mach_absolute_time();
+        while (cl_ol_down) {
+            usleep(20000); if (!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) { cl_ol_down = 0; break; }
+            nex = 0;
+            if (CGSGetWindowList(cl_tbe_cid, cl_tbe_cid, 64, wids, &n) == 0) for (i = 0; i < n && nex < 64; i++) {
+                CGRect r; unsigned char oi = 0; struct cl_ovl *o; int k; if (CGSWindowIsOrderedIn(cl_tbe_cid, wids[i], &oi) || !oi || CGSGetWindowBounds(cl_tbe_cid, wids[i], &r)) continue;
+                if ((o = cl_ovl_find(wids[i], 0)) && o->active) { for (k = 0; k < o->nrects && nex < 80; k++) ex[nex++] = o->rects[k]; continue; }
+                for (k = 0; k < CL_NDISP; k++) if (cl_disps[k].used && r.size.width >= CGDisplayBounds((CGDirectDisplayID)cl_disps[k].id).size.width && r.size.height >= CGDisplayBounds((CGDirectDisplayID)cl_disps[k].id).size.height - 40) break;
+                if (k < CL_NDISP) {      /* the desktop of the Mac OS 9 Finder doesn't count, a full-screen game does */
+                    int q; struct cl_child *c = 0; for (q = 0; q < cl_nwowner; q++) if (cl_wowner[q].wid == wids[i]) c = cl_kid(cl_wowner[q].low);
+                    if (!c || c->type == 'FNDR') continue;
+                }
+                ex[nex++] = r;
+            }
+            pthread_mutex_lock(&cl_ol_mu); looks++;
+            for (di = 0; di < CL_NDISP; di++) if (cl_ol[di].w) {
+                struct cl_line l[32]; int m; memset(l, 0, sizeof l); m = cl_ol_find(di, ex, nex, l);
+                if (!m && cl_ol[di].shown && ++cl_ol[di].missed < 3) continue;      /* between taking it away and drawing it at the next place */
+                if (m) cl_ol[di].missed = 0;
+                cl_ol_show(di, l, m);
+            }
+            pthread_mutex_unlock(&cl_ol_mu);
+        }
+        for (di = 0; di < CL_NDISP; di++) cl_ol_show(di, 0, 0);
+        if (cl_ol_mode > 1) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); fprintf(stderr, "[outline] looked %d times in %.0f ms, %d windows\n", looks, (mach_absolute_time() - t0) * (double)tb.numer / tb.denom / 1e6, nex); }
+    }
+    return 0;
+}
 static long cl_CGSFlushClassicShape(long a,long b,long c,long d,long e,long f,long g,long h)
 {
     static int own = -1; long reg = 0; CGRect r;
@@ -2082,7 +3225,7 @@ static long cl_CGSFlushClassicShape(long a,long b,long c,long d,long e,long f,lo
     if (!own) return CGSFlushClassicShape(a,b,c,d,e,f,g,h);
     if (b && CGSBoundingShapeGetRegion(b, &reg) == 0 && reg) {
         if (CGSGetRegionBounds(reg, &r) == 0) {
-            int k = cl_own_flush(a, r);
+            int k = cl_flush_changed(a, r); if (k > 0) cl_draws++;
             static int n; if (cfg_get("CLASSICUS_GFX_LOG") && n++ < 30) fprintf(stderr, "[gfx] own flush %d,%d %dx%d -> %d window(s)\n", (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height, k);
         }
         CGSReleaseRegion(reg);
@@ -2105,11 +3248,11 @@ DYLD_INTERPOSE(cl_CGSDisplayCanHWCopy, CGSDisplayCanHWCopy)
 extern long CGSSetWindowTags(long,long,long,long,long,long,long,long);
 static long cl_CGSSetWindowTags(long a,long b,long c,long d,long e,long f,long g,long h)
 {
-    long r; UInt32 save[2] = {0, 0}; const char *v = cfg_get("CLASSICUS_TAG_DROP"); UInt32 drop = v ? strtoul(v, 0, 16) : (cl_is_105() ? 0x40000 : 0);   /* 10.5: this tag makes window changes leave stale pixels in the Dock layer. 0x2 = fade out during Expose */
+    long r; UInt32 save[2] = {0, 0}; const char *v = cfg_get("CLASSICUS_TAG_DROP"); UInt32 drop = v ? strtoul(v, 0, 16) : (cl_own_gfx() ? 0x40000 : 0);   /* 10.5: this tag makes window changes leave stale pixels in the Dock layer. 0x2 = fade out during Expose */
     if (c) { save[0] = ((UInt32 *)c)[0]; save[1] = ((UInt32 *)c)[1]; ((UInt32 *)c)[0] &= ~drop;
              /* 10.5 draws a drop shadow around every window; 10.4 draws none around Classic's windows.
                 Add the no-shadow tag (0x8) to each Classic window (CLASSICUS_WINDOW_SHADOWS=1 keeps the shadows). */
-             { const char *ws = cfg_get("CLASSICUS_WINDOW_SHADOWS"); if (cl_is_105() && !(ws && atoi(ws))) ((UInt32 *)c)[0] |= 0x8; } }
+             { const char *ws = cfg_get("CLASSICUS_WINDOW_SHADOWS"); if (cl_own_gfx() && !(ws && atoi(ws))) ((UInt32 *)c)[0] |= 0x8; } }
     r = (c && !((UInt32 *)c)[0] && !((UInt32 *)c)[1]) ? 0 : CGSSetWindowTags(a,b,c,d,e,f,g,h);
     if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] CGSSetWindowTags(%lx, %lx, %08lx %08lx, %ld) drop %lx = %ld\n", a, b, (unsigned long)save[0], (unsigned long)save[1], d, (unsigned long)drop, r);
     if (c) { ((UInt32 *)c)[0] = save[0]; }
@@ -2122,7 +3265,7 @@ extern long CGBlt_copyBytes(long,long,long,long,long,long,long,long);
 static long cl_CGBlt_copyBytes(long a,long b,long c,long d,long e,long f,long g,long h)
 {
     static int own = -1; static int n;
-    if (own < 0) { const char *v = cfg_get("CLASSICUS_OWN_BLT"); own = v ? atoi(v) : cl_is_105(); }
+    if (own < 0) { const char *v = cfg_get("CLASSICUS_OWN_BLT"); own = v ? atoi(v) : cl_own_gfx(); }
     if (cfg_get("CLASSICUS_GFX_LOG") && n++ < 20) fprintf(stderr, "[gfx] CGBlt_copyBytes(w %ld, h %ld, src %lx, dst %lx, srb %ld, drb %ld)\n", a, b, c, d, e, f);
     if (own && a > 0 && b > 0 && c && d && e >= a && f >= a && a <= 65536 && b <= 8192) {
         long y;
@@ -2145,7 +3288,7 @@ static long cl_CGSGetDisplayBaseAddress(long a,long b,long c,long d,long e,long 
        over other windows. Give it a private shadow buffer instead; our own flush copies it into TBE's windows. */
     if (r == 0 && b && *(void **)b) {
         static int use = -1; struct cl_disp *D = cl_disp_for(a);
-        if (use < 0) { const char *v = cfg_get("CLASSICUS_SHADOW_FB"); use = v ? atoi(v) : cl_is_105(); }
+        if (use < 0) { const char *v = cfg_get("CLASSICUS_SHADOW_FB"); use = v ? atoi(v) : cl_own_gfx(); }
         if (use) {
             CGDirectDisplayID disp = (CGDirectDisplayID)a; size_t now = CGDisplayBytesPerRow(disp) * CGDisplayPixelsHigh(disp);
             if (!D->shadow || now > D->size) {   /* (or a display came back with more pixels than any mode it had) */
@@ -2172,7 +3315,7 @@ static long cl_CGSGetDisplayRowBytes(long a,long b,long c,long d,long e,long f,l
 {
     long r = CGSGetDisplayRowBytes(a,b,c,d,e,f,g,h);
     struct cl_disp *D = cl_disp_for(a);
-    if (r == 0 && b && D->vdepth) *(long *)b = (D->vw * D->vdepth + 31) & ~31;
+    if (r == 0 && b && D->vdepth) *(long *)b = D->vbits ? cl_rowbytes(D->vw, D->vbits) : (D->vw * D->vdepth + 31) & ~31;
     if (r == 0 && b) D->rowbytes = *(long *)b;
     if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] CGSGetDisplayRowBytes(%lx) = %ld -> %ld\n", a, r, b ? *(long *)b : 0);
     return r;
@@ -2194,12 +3337,24 @@ CL_LOGWRAP(CGSSetWindowEventMask, 20)
 /* TBE asks for retained windows (backing type 0). 10.5 emulates retained windows through the screen, so when one
    shrinks or moves, its old pixels stay behind in other retained layers (the Dock's full-screen window turns
    white). With our own flush, buffered windows work, so ask for those on 10.5. */
-static int cl_is_105(void) { static int v = -1; if (v < 0) { SInt32 g = 0; Gestalt(gestaltSystemVersion, &g); v = g >= 0x1050; } return v; }
+/* 10.5 and later, and 10.4 on an Intel Mac (under Rosetta), whose window server and process manager have no Classic either */
+static int cl_rosetta(void) { return dlsym(RTLD_DEFAULT, "classicus_picture_diff") != 0; }     /* rhost.dylib is there */
+static int cl_is_105(void) { static int v = -1; if (v < 0) { SInt32 g = 0; Gestalt(gestaltSystemVersion, &g); v = g >= 0x1050 || cl_rosetta(); } return v; }
+static int cl_tiger(void) { static int v = -1; if (v < 0) { SInt32 g = 0; Gestalt(gestaltSystemVersion, &g); v = g < 0x1050 && !cl_rosetta(); } return v; }
+static int cl_own_gfx(void)
+{
+    static int v = -1; const char *s; CFPropertyListRef p;
+    if (v >= 0) return v;
+    if (!cl_tiger()) return v = cl_is_105();
+    if ((s = cfg_get("CLASSICUS_OWN_GFX"))) return v = atoi(s) != 0;
+    p = CFPreferencesCopyValue(CFSTR("ClassicusColors"), CFSTR("com.apple.Classic"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    v = !(p && CFGetTypeID(p) == CFBooleanGetTypeID() && !CFBooleanGetValue(p)); if (p) CFRelease(p); return v;
+}
 extern long CGSNewWindow(long,long,long,long,long,long,long,long);
 static long cl_CGSNewWindow(long a,long b,long c,long d,long e,long f,long g,long h)
 {
     long r, bt = b; const char *v = cfg_get("CLASSICUS_BUFFERED_WINDOWS");
-    if (b == 0 && (v ? atoi(v) : cl_is_105())) bt = 2;
+    if (b == 0 && (v ? atoi(v) : cl_own_gfx())) bt = 2;
     r = CGSNewWindow(a,bt,c,d,e,f,g,h);
     if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] CGSNewWindow(%lx, type %ld->%ld, %lx, %lx, %lx) = %ld -> wid %lx\n", a, b, bt, c, d, e, r, (r == 0 && d > 0x1000) ? *(long *)d : 0);
     return r;
@@ -2209,7 +3364,7 @@ CL_LOGWRAP(CGSAddSurface, 10)
 CL_LOGWRAP(CGSOrderSurface, 10)
 CL_LOGWRAP(CGSSetSurfaceBounds, 10)
 CL_LOGWRAP(CGSShapeSurface, 10)
-extern long CGSSetWindowShape(long,long,long,long,long,long,long,long);
+extern long CGSSetWindowShape(long cid, long wid, float x, float y, long region, long f, long g, long h);
 /* windows we ordered out because TBE gave them an empty shape */
 static long cl_hidden[64]; static int cl_nhidden;
 static int cl_hidden_remove(long wid) { int k; for (k = 0; k < cl_nhidden; k++) if (cl_hidden[k] == wid) { cl_hidden[k] = cl_hidden[--cl_nhidden]; return 1; } return 0; }
@@ -2221,8 +3376,38 @@ extern CGRect *CGSNextRect(long en);
 extern long CGSReleaseRegionEnumerator(long en);
 extern long CGSSetWindowOpacity(long cid, long wid, long opaque);
 extern long CGSNewRegionWithRect(const CGRect *r, long *out);
-static long cl_CGSSetWindowShape(long a,long b,long c,long d,long e,long f,long g,long h)
+/* Menus. The Mac OS 9 menu bar and its open menu are one window. From one menu to the next the window server gets three things to show:
+   the window without the old menu, the window with room for the new one (and what was behind it), and the menu when Mac OS 9 has drawn it.
+   That flickers. So hold the screen when a menu closes, for 70 ms or until the next one opens, and then until that one is drawn: nothing new
+   for CLASSICUS_MENU_QUIET (45) ms, at most CLASSICUS_MENU_HOLD (140; 0: off) ms. */
+extern long CGSDisableUpdate(long cid), CGSReenableUpdate(long cid);
+static pthread_mutex_t cl_mh_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cl_mh_c = PTHREAD_COND_INITIALIZER; static int cl_mh_on, cl_mh_quiet = 45, cl_mh_open, cl_mh_max = -1, cl_mh_log; static volatile double cl_mh_from, cl_mh_last, cl_mh_shape;
+static void *cl_mh_thread(void *arg)
 {
+    for (;;) {
+        double from; pthread_mutex_lock(&cl_mh_m); while (!cl_mh_on) pthread_cond_wait(&cl_mh_c, &cl_mh_m); from = cl_mh_from; pthread_mutex_unlock(&cl_mh_m);
+        for (;;) { double t = cl_now(); if (!cl_mh_open ? t - cl_mh_shape >= 0.07 : t - cl_mh_last >= cl_mh_quiet / 1000.0 || t - cl_mh_shape >= cl_mh_max / 1000.0) break; if (t - from >= 0.4) break; usleep(3000); }
+        pthread_mutex_lock(&cl_mh_m); cl_mh_on = 0; CGSReenableUpdate(cl_tbe_cid); pthread_mutex_unlock(&cl_mh_m);
+        if (cl_mh_log) fprintf(stderr, "[menu] %.3f shown after %.0f ms\n", cl_now(), (cl_now() - from) * 1000);
+    }
+    return 0;
+}
+static int cl_menu_logging(void) { return cl_mh_log; }
+static void cl_menu_drawn(void) { if (cl_mh_on) cl_mh_last = cl_now(); }
+static void cl_menu_hold(long region)
+{
+    CGRect r = CGRectZero; if (region) CGSGetRegionBounds(region, &r);
+    if (cl_mh_max < 0) {
+        const char *v = cfg_get("CLASSICUS_MENU_HOLD"), *q = cfg_get("CLASSICUS_MENU_QUIET"); pthread_t t; cl_mh_log = cfg_get("CLASSICUS_MENU_LOG") != 0; if (q && atoi(q) > 0) cl_mh_quiet = atoi(q);
+        cl_mh_max = v ? atoi(v) : 140; if (cl_mh_max > 500) cl_mh_max = 500; if (cl_mh_max > 0 && !pthread_create(&t, 0, cl_mh_thread, 0)) pthread_detach(t); else cl_mh_max = 0;
+    }
+    if (cl_mh_log) { fprintf(stderr, "[menu] %.3f shape %d,%d %dx%d\n", cl_now(), (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height); }
+    if (!cl_mh_max || !cl_tbe_cid) return;
+    pthread_mutex_lock(&cl_mh_m); cl_mh_last = cl_mh_shape = cl_now(); cl_mh_open = r.size.height > 40; if (!cl_mh_on) { cl_mh_on = 1; cl_mh_from = cl_mh_last; CGSDisableUpdate(cl_tbe_cid); pthread_cond_signal(&cl_mh_c); } pthread_mutex_unlock(&cl_mh_m);
+}
+static long cl_CGSSetWindowShape(long a,long b,float c,float d,long e,long f,long g,long h)
+{
+    cl_flush_all = 6; if (b && b == cl_mbar_wid) cl_menu_hold(e); else if (cl_mh_log) { CGRect q = CGRectZero; if (e) CGSGetRegionBounds(e, &q); fprintf(stderr, "[menu] %.3f window %lx shape %d,%d %dx%d\n", cl_now(), b, (int)q.origin.x, (int)q.origin.y, (int)q.size.width, (int)q.size.height); }
     long r; struct cl_ovl *o = cl_leopard_gfx ? cl_ovl_find(b, 0) : 0;
     if (o && e) {
         /* remember the logical shape, give the window all the displays */
@@ -2277,7 +3462,7 @@ extern long CGSUnionRegion(long a, long b, long *out);
 extern long CGSCopyRegion(long a, long *out);
 extern int CGSRegionsEqual(long a, long b);
 extern int CGSRegionIsEmpty(long a);
-static int cl_fake_locks(void) { static int v = -1; if (v < 0) { const char *s = cfg_get("CLASSICUS_FAKE_VISLOCK"); v = s ? atoi(s) : cl_is_105(); } return v; }
+static int cl_fake_locks(void) { static int v = -1; if (v < 0) { const char *s = cfg_get("CLASSICUS_FAKE_VISLOCK"); v = s ? atoi(s) : cl_own_gfx(); } return v; }
 struct cl_vis { long wid, vis, exposed; long seed; };
 static struct cl_vis cl_vis[64]; static pthread_mutex_t cl_vm = PTHREAD_MUTEX_INITIALIZER;
 static struct cl_vis *cl_vis_for(long wid)
@@ -2367,9 +3552,10 @@ CL_LOGWRAP(CGSSetMouseFocusWindow, 10)
 extern long CGSOrderWindow(long,long,long,long,long,long,long,long);
 static long cl_CGSOrderWindow(long a,long b,long c,long d,long e,long f,long g,long h)
 {
+    cl_flush_all = 6;
     long r;
     if (cl_hidden_remove(b) && c != 0) { /* TBE orders a window we hid: keep it hidden until it gets a shape */ cl_hidden_add(b); return 0; }
-    r = CGSOrderWindow(a,b,c,d,e,f,g,h);
+    r = CGSOrderWindow(a,b,c,d,e,f,g,h); if (cl_mh_log) fprintf(stderr, "[menu] %.3f window %lx order %ld\n", cl_now(), b, c);
     if (cfg_get("CLASSICUS_GFX_LOG")) { static int n; if (n++ < 30) fprintf(stderr, "[gfx] CGSOrderWindow(%lx, %lx, %ld, %lx) = %ld\n", a, b, c, d, r); }
     if (r == 0 && c != 0 && cl_leopard_gfx) {
         CGRect wr;
@@ -2387,7 +3573,7 @@ static long cl_CGSSetWindowLevel(long a,long b,long c,long d,long e,long f,long 
     if (r == 0 && c == 26) {   /* Mac OS 9's menu bar window */
         const char *sv = cfg_get("CLASSICUS_MBAR_SHADOW");
         cl_mbar_wid = b;
-        if (cl_is_105() && !(sv && atoi(sv))) {   /* 10.5 gives windows at this level a heavy drop shadow; 10.4's menu bar has none */
+        if (cl_own_gfx() && !(sv && atoi(sv))) {   /* 10.5 gives windows at this level a heavy drop shadow; 10.4's menu bar has none */
             UInt32 tags[2] = { 0x8 | 0x800, 0 };  /* no shadow; and it is on every space, as a menu bar should be */
             long tr = CGSSetWindowTags(a, b, (long)tags, 32, 0, 0, 0, 0);
             if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] menu bar %lx: no shadow = %ld\n", b, tr);
@@ -2514,23 +3700,57 @@ static OSStatus cl_drag_keeper(PasteboardRef pb, PasteboardItemID item, CFString
     if (cl_drag_log()) fprintf(stderr, "[drag] %.3f keeper(%s) = %ld\n", CFAbsoluteTimeGetCurrent(), t, (long)e);
     return e;
 }
+/* A drop on the 10.6 Finder: it asks to be told when the drag is over (message 11) and refuses every other drag, whoever's, until then.
+   The Drag Manager files that wish under the connection that the drag belongs to, but looks for it under the process's default one. Classic
+   has two connections, so the Finder waited until the next drag (which failed) had passed: every second clipping couldn't be made. Send it. */
+static CFMessagePortRef cl_dm_port; static CFDataRef cl_dm_data;
+static SInt32 cl_CFMessagePortSendRequest(CFMessagePortRef p, SInt32 id, CFDataRef d, CFTimeInterval st, CFTimeInterval rt, CFStringRef m, CFDataRef *rd)
+{
+    SInt32 r = CFMessagePortSendRequest(p, id, d, st, rt, m, rd); const unsigned char *q = d && CFDataGetLength(d) == 178 ? CFDataGetBytePtr(d) : 0;
+    if (q && (id == 2 || id == 11)) {
+        if (cl_dm_port) { CFRelease(cl_dm_port); CFRelease(cl_dm_data); cl_dm_port = 0; cl_dm_data = 0; }
+        if (id == 2 && !r && !q[0x9e] && !q[0x9f] && !q[0xa0] && q[0xa1] == 1) { cl_dm_port = (CFMessagePortRef)CFRetain(p); cl_dm_data = CFDataCreateCopy(0, d); }
+    }
+    if (q && cl_drag_log() > 1) fprintf(stderr, "[drag] message %d (wish %d) = %d\n", (int)id, q[0xa1], (int)r);
+    return r;
+}
+static void cl_drag_over(void)
+{
+    SInt32 r; if (!cl_dm_port) return;
+    r = CFMessagePortSendRequest(cl_dm_port, 11, cl_dm_data, 0.25, 0, 0, 0); if (cl_drag_log()) fprintf(stderr, "[drag] told the other application that the drag is over: %d\n", (int)r);
+    CFRelease(cl_dm_port); CFRelease(cl_dm_data); cl_dm_port = 0; cl_dm_data = 0;
+}
+static void cl_drag_messages(void)
+{
+    int i; if (!dlsym(RTLD_DEFAULT, "CoreDragRequestDragCompleteMessage")) return;
+    for (i = 0; i < _dyld_image_count(); i++) if (strstr(_dyld_get_image_name(i), "/HIServices.framework/")) classicus_rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), "_CFMessagePortSendRequest ");
+}
+DYLD_INTERPOSE(cl_CFMessagePortSendRequest, CFMessagePortSendRequest)
 extern OSStatus CoreDragStartDragging(long,long,long,long,long,long,long,long);
 static long cl_CoreDragStartDragging(long a,long b,long c,long d,long e,long f,long g,long h)
 {
-    long r; if (cl_drag_log()) fprintf(stderr, "[drag] %.3f CoreDragStartDragging(%lx, actions %lx) on thread %p\n", CFAbsoluteTimeGetCurrent(), a, d, pthread_self());
+    long r; if (cl_drag_log()) { extern int pthread_main_np(void); fprintf(stderr, "[drag] %.3f CoreDragStartDragging(%lx, actions %lx) on thread %p main %d, runloop %p, connection %x\n", CFAbsoluteTimeGetCurrent(), a, d, pthread_self(), pthread_main_np(), CFRunLoopGetCurrent(), _CGSDefaultConnection()); }
     if (cl_is_105()) cl_pb_attach_port();
-    r = CoreDragStartDragging(a,b,c,d,e,f,g,h);
+    r = CoreDragStartDragging(a,b,c,d,e,f,g,h); cl_drag_over();
     if (cl_drag_log()) fprintf(stderr, "[drag] %.3f CoreDragStartDragging = %ld\n", CFAbsoluteTimeGetCurrent(), r);
     return r;
 }
 DYLD_INTERPOSE(cl_CoreDragStartDragging, CoreDragStartDragging)
+extern long CoreDragCreate(long,long,long,long,long,long,long,long), CoreDragDispose(long,long,long,long,long,long,long,long);
+static long cl_CoreDragCreate(long a,long b,long c,long d,long e,long f,long g,long h)
+{ long r = CoreDragCreate(a,b,c,d,e,f,g,h); if (cl_drag_log()) fprintf(stderr, "[drag] %.3f CoreDragCreate(%lx, %lx, %lx) = %ld: %lx\n", CFAbsoluteTimeGetCurrent(), a, b, c, r, a > 0x1000 ? *(long *)a : 0); return r; }
+DYLD_INTERPOSE(cl_CoreDragCreate, CoreDragCreate)
+static long cl_CoreDragDispose(long a,long b,long c,long d,long e,long f,long g,long h)
+{ long r = CoreDragDispose(a,b,c,d,e,f,g,h); if (cl_drag_log()) fprintf(stderr, "[drag] %.3f CoreDragDispose(%lx) = %ld\n", CFAbsoluteTimeGetCurrent(), a, r); return r; }
+DYLD_INTERPOSE(cl_CoreDragDispose, CoreDragDispose)
 /* Drops on Classic windows. 10.4 files drag handlers under the connection given to CoreDragRegisterClient (TBE's own, which
    owns the Classic windows); 10.5 ignores that argument and files them under the process's default connection, so a drag
    over a Classic window finds no handlers. Use 10.5's ...OnConnection calls with TBE's connection. */
 static long cl_drag_cid;
 extern OSStatus CoreDragRegisterClient(long);
 static long cl_CoreDragRegisterClient(long cid,long b,long c,long d,long e,long f,long g,long h)
-{ cl_drag_cid = cid; if (cl_drag_log()) fprintf(stderr, "[drag] CoreDragRegisterClient(%lx)\n", cid); return CoreDragRegisterClient(cid); }
+{ cl_drag_cid = cid; cl_drag_messages(); if (cl_drag_log()) { extern int pthread_main_np(void); fprintf(stderr, "[drag] CoreDragRegisterClient(%lx) on thread %p main %d, runloop %p main %p, connection %x\n", cid, pthread_self(), pthread_main_np(), CFRunLoopGetCurrent(), CFRunLoopGetMain(), _CGSDefaultConnection()); }
+  return CoreDragRegisterClient(cid); }
 DYLD_INTERPOSE(cl_CoreDragRegisterClient, CoreDragRegisterClient)
 #define CL_DRAG_INSTALL(fn) extern long fn(long,long,long,long); \
 static long cl_##fn(long proc,long win,long ref,long out,long e,long f,long g,long h) { \
@@ -2558,6 +3778,8 @@ static OSStatus cl_PasteboardSetPromiseKeeper(PasteboardRef pb, PasteboardPromis
 DYLD_INTERPOSE(cl_PasteboardSetPromiseKeeper, PasteboardSetPromiseKeeper)
 static OSStatus cl_PasteboardPutItemFlavor(PasteboardRef pb, PasteboardItemID item, CFStringRef flavor, CFDataRef data, PasteboardFlavorFlags flags)
 {
+    if (pb == cl_drag_pb && flavor && cfg_get("CLASSICUS_DRAG_SKIP")) { char t[128] = ""; CFStringGetCString(flavor, t, sizeof t, kCFStringEncodingUTF8); if (strstr(cfg_get("CLASSICUS_DRAG_SKIP"), t)) { fprintf(stderr, "[drag] skipped %s\n", t); return 0; } }
+    if (pb == cl_drag_pb && cfg_get("CLASSICUS_DRAG_FLAGS")) flags = strtoul(cfg_get("CLASSICUS_DRAG_FLAGS"), 0, 0);
     OSStatus r = PasteboardPutItemFlavor(pb, item, flavor, data, flags);
     static int keep = -1;
     if (keep < 0) { const char *v = cfg_get("CLASSICUS_KEEP_PROMISES"); keep = v ? atoi(v) : cl_is_105(); }
@@ -2575,6 +3797,27 @@ static OSStatus cl_PasteboardPutItemFlavor(PasteboardRef pb, PasteboardItemID it
     return r;
 }
 DYLD_INTERPOSE(cl_PasteboardPutItemFlavor, PasteboardPutItemFlavor)
+/* Text from Mac OS X. The pasteboard makes the old 'TEXT' in the encoding of the user's own first language, and hands over plain UTF-16 when the text has
+   a character that isn't in it. Mac OS 9 may be in another language: make it in Mac OS 9's encoding, with a ? for what isn't there. */
+static OSStatus cl_PasteboardCopyItemFlavorData(PasteboardRef pb, PasteboardItemID item, CFStringRef flavor, CFDataRef *out)
+{
+    OSStatus r = PasteboardCopyItemFlavorData(pb, item, flavor, out); CFDataRef u = 0, d; CFMutableStringRef s; CFStringRef c; CFIndex n; int raw;
+    if (r || !out || !*out || !flavor || CFStringCompare(flavor, CFSTR("com.apple.traditional-mac-plain-text"), 0)) return r;
+    if (PasteboardCopyItemFlavorData(pb, item, CFSTR("public.utf16-plain-text"), &u) || !u) return r;
+    if (cl_nnfd < 0) { char p[1024]; classic_sysfolder_path(p, sizeof p); cl_read_nfd(p); }
+    n = CFDataGetLength(u); raw = n && CFDataGetLength(*out) == n && !memcmp(CFDataGetBytePtr(u), CFDataGetBytePtr(*out), n);
+    if ((raw || cl_os9_enc != kTextEncodingMacRoman) && (c = CFStringCreateWithCharacters(0, (const UniChar *)CFDataGetBytePtr(u), n / 2))) {
+        if ((s = CFStringCreateMutableCopy(0, 0, c))) {
+            CFStringFindAndReplace(s, CFSTR("\r\n"), CFSTR("\r"), CFRangeMake(0, CFStringGetLength(s)), 0);
+            CFStringFindAndReplace(s, CFSTR("\n"), CFSTR("\r"), CFRangeMake(0, CFStringGetLength(s)), 0);
+            if ((d = CFStringCreateExternalRepresentation(0, s, cl_os9_enc, '?'))) { CFRelease(*out); *out = d; }
+            CFRelease(s);
+        }
+        CFRelease(c);
+    }
+    CFRelease(u); return r;
+}
+DYLD_INTERPOSE(cl_PasteboardCopyItemFlavorData, PasteboardCopyItemFlavorData)
 /* ---- Safety net: never let Classic shut down, restart or log out the Mac OS X session. TBE forwards some Apple
    Events from Mac OS 9 to Mac OS X (Classic Support hands documents to the Finder, for one); drop the
    'aevt'/'shut','rest','rlgo','logo' ones on their way out. ---- */
@@ -2615,11 +3858,21 @@ static int cl_finder_quits_host(const AppleEvent *ae)
         cl_synth(0x15, 8, tp.lowLongOfPSN); cl_poke(); }
     return 1;
 }
+/* The answer to an event from a Mac OS 9 application comes to a port of its own (TBE leaves its PSN in the event: 'tbsc'). On 10.4
+   aeCheckinApp made that port known to the system as the process's; later systems send the answer to TBE's own port, where TBE turns
+   it away, and "tell application "Finder"" in Mac OS 9's Script Editor waits a minute for nothing. So say where to answer. */
+static void cl_answer_to(AppleEvent *dup, AESendMode mode)
+{
+    ProcessSerialNumber me; DescType t; Size sz; struct cl_child *k; mach_port_t port;
+    if ((mode & 3) != kAEQueueReply || AEGetAttributePtr(dup, 'tbsc', typeProcessSerialNumber, &t, &me, sizeof me, &sz) || !(k = cl_kid(me.lowLongOfPSN)) || !(port = k->aeport)) return;
+    { OSStatus e = AEPutAttributePtr(dup, 'repp', typeMachPort, &port, sizeof port); if (cl_ae_log() || e) fprintf(stderr, "[ae] the answer goes to %s, port 0x%x: %ld\n", k->name, port, (long)e); }
+}
 static OSStatus cl_AESendMessage(const AppleEvent *ae, AppleEvent *reply, AESendMode mode, long timeout)
 {
     OSStatus r; static int nerr;
     if (cl_is_session_event(ae)) return errAEEventNotHandled;
-    if (cl_unwanted_answer(ae)) { static int nd; if (nd++ < 3) fprintf(stderr, "[ae] dropped the answer to our own event\n"); return noErr; }
+    if (cl_relay_answer(ae)) return noErr;
+    if (cl_unwanted_answer(ae)) { static int nd; const char *dbg = cfg_get("CLASSICUS_DEBUG_COMMANDS"); if (nd++ < 3 || (dbg && *dbg == 0x31)) fprintf(stderr, "[ae] dropped the answer to our own event\n"); return noErr; }
     {   /* An Apple Event from one Mac OS 9 process to another (e.g. 'aevt'/'amis', the Apple menu asking the Finder -
            Classic Support - to open an item) is addressed by PSN. Our child PSNs are fake on 10.5, so the host can't
            deliver it (-600): send it to the child's Apple Event port instead, as TBE does on 10.4. */
@@ -2635,11 +3888,13 @@ static OSStatus cl_AESendMessage(const AppleEvent *ae, AppleEvent *reply, AESend
             return r;
         }
         if (cl_finder_quits_host(ae)) return noErr;
-        if (!AEGetAttributePtr(ae, keyAddressAttr, typeProcessSerialNumber, &t, &tp, sizeof tp, &sz) && !tp.highLongOfPSN && cl_m2h(tp.lowLongOfPSN) != tp.lowLongOfPSN) {
+        if (!AEGetAttributePtr(ae, keyAddressAttr, typeProcessSerialNumber, &t, &tp, sizeof tp, &sz) && !tp.highLongOfPSN && (cl_m2h(tp.lowLongOfPSN) != tp.lowLongOfPSN || (mode & 3) == kAEQueueReply)) {
             AppleEvent dup = {typeNull, 0};   /* to a Mac OS X process: its real PSN */
             tp.lowLongOfPSN = cl_m2h(tp.lowLongOfPSN);
             r = AEDuplicateDesc(ae, &dup);
             if (!r) r = AEPutAttributePtr(&dup, keyAddressAttr, typeProcessSerialNumber, &tp, sizeof tp);
+            if (!r) cl_answer_to(&dup, mode);
+            if (!r) cl_name_jobs(&dup);
             if (!r) r = AESendMessage(&dup, reply, mode, timeout);
             if (cl_ae_log() || r) { char d[160]; cl_ae_desc(ae, d, sizeof d); fprintf(stderr, "[ae] AESendMessage(%s, mode %lx) -> host psn %lx = %ld\n", d, (long)mode, (unsigned long)tp.lowLongOfPSN, (long)r); }
             AEDisposeDesc(&dup); return r;
@@ -2651,17 +3906,38 @@ static OSStatus cl_AESendMessage(const AppleEvent *ae, AppleEvent *reply, AESend
 }
 DYLD_INTERPOSE(cl_AESendMessage, AESendMessage)
 
+/* Return IDs have 32 bits in Mac OS 9 and in TBE's list of what it waits for, but the Apple Event Manager of 10.5 and 10.6 keeps only
+   the low 16. TBE would not know the answer: give it the whole number from its list. */
+static void cl_whole_return_id(const AppleEvent *ae, SInt32 *p)
+{
+    OSType id = 0; DescType t2; Size z2; void **q;
+    if (AEGetAttributePtr(ae, keyEventIDAttr, typeType, &t2, &id, sizeof id, &z2) || id != kAEAnswer) return;
+    ((void (*)(long))0x5e0308fc)(*(long *)0x5e0a35a4);
+    for (q = *(void ***)0x5e0a35e8; q; q = *q) if ((SInt16)((SInt32 *)q)[2] == (SInt16)*p) { *p = ((SInt32 *)q)[2]; break; }
+    ((void (*)(long))0x5e0308bc)(*(long *)0x5e0a35a4);
+}
+extern OSStatus aeDecodeMachMsg(mach_msg_header_t *, AppleEvent *, Boolean *);
+static OSStatus cl_aeDecodeMachMsg(mach_msg_header_t *m, AppleEvent *ae, Boolean *isreply)
+{
+    OSStatus r = aeDecodeMachMsg(m, ae, isreply);
+    if (cl_ae_log()) { char d[160] = ""; SInt32 id = 0; DescType t; Size z; if (!r) { cl_ae_desc(ae, d, sizeof d); AEGetAttributePtr(ae, keyReturnIDAttr, typeSInt32, &t, &id, sizeof id, &z); }
+        fprintf(stderr, "[ae] arrived at port 0x%x: %s, return ID %lx, answer %d = %ld\n", m->msgh_local_port, d, (long)id, isreply ? *isreply : -1, (long)r); }
+    return r;
+}
+DYLD_INTERPOSE(cl_aeDecodeMachMsg, aeDecodeMachMsg)
+
 /* ---- Sound diagnostics (CLASSICUS_AUDIO_LOG=1): log the host CoreAudio calls Mac OS 9's Sound Manager makes and,
    every ~2 s while the device runs, how many buffers it filled and their peak level. ---- */
 #include <CoreAudio/CoreAudio.h>
 static AudioDeviceIOProc cl_au_proc; static void *cl_au_client; static unsigned long cl_au_calls; static float cl_au_peak;
-static int cl_au_log(void) { static int v = -1; if (v < 0) { const char *c = cfg_get("CLASSICUS_AUDIO_LOG"); v = c && atoi(c); } return v; }
+static int cl_au_log(void) { static int v = -1; if (v < 0) { const char *c = cfg_get("CLASSICUS_AUDIO_LOG"); v = c ? atoi(c) : 0; } return v; }      /* 2: also the samples, as floats, into /tmp/classicus-audio.raw */
 static OSStatus cl_au_wrap(AudioDeviceID dev, const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *it,
                            AudioBufferList *out, const AudioTimeStamp *ot, void *cl)
 {
     OSStatus r = cl_au_proc(dev, now, in, it, out, ot, cl_au_client); UInt32 b, i;
     for (b = 0; out && b < out->mNumberBuffers; b++) { float *f = out->mBuffers[b].mData; UInt32 n = out->mBuffers[b].mDataByteSize / 4;
-        for (i = 0; f && i < n; i += 4) { float a = f[i] < 0 ? -f[i] : f[i]; if (a > cl_au_peak) cl_au_peak = a; } }
+        for (i = 0; f && i < n; i += 4) { float a = f[i] < 0 ? -f[i] : f[i]; if (a > cl_au_peak) cl_au_peak = a; }
+        if (f && cl_au_log() == 2) { static FILE *raw; if (!raw) raw = fopen("/tmp/classicus-audio.raw", "w"); if (raw) { fwrite(f, 4, n, raw); fflush(raw); } } }
     if (++cl_au_calls % 200 == 0) { fprintf(stderr, "[classicus] audio: %lu buffers, peak %.3f\n", cl_au_calls, cl_au_peak); cl_au_peak = 0; }
     return r;
 }
@@ -2683,7 +3959,7 @@ static OSStatus cl_AudioDeviceStart(AudioDeviceID dev, AudioDeviceIOProc proc)
 {
     OSStatus r;
     if (cl_au_log() && proc == cl_au_proc) proc = cl_au_wrap;
-    r = AudioDeviceStart(dev, proc);
+    r = AudioDeviceStart(dev, proc); cl_sounds = 1; cl_awake();
     if (cl_au_log()) fprintf(stderr, "[classicus] AudioDeviceStart(dev %lu) = %ld\n", (unsigned long)dev, (long)r);
     return r;
 }
@@ -2692,7 +3968,7 @@ static OSStatus cl_AudioDeviceStop(AudioDeviceID dev, AudioDeviceIOProc proc)
 {
     OSStatus r;
     if (cl_au_log() && proc == cl_au_proc) proc = cl_au_wrap;
-    r = AudioDeviceStop(dev, proc);
+    r = AudioDeviceStop(dev, proc); cl_sounds = 0;
     if (cl_au_log()) fprintf(stderr, "[classicus] AudioDeviceStop(dev %lu) = %ld after %lu buffers\n", (unsigned long)dev, (long)r, cl_au_calls);
     return r;
 }
@@ -2731,20 +4007,61 @@ DYLD_INTERPOSE(cl_AlertSoundPlay, AlertSoundPlay)
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 static int cl_net_log(void) { static int v = -1; if (v < 0) { const char *c = cfg_get("CLASSICUS_NET_LOG"); v = c && atoi(c); } return v; }
-static int cl_socket(int d, int t, int p) { int r = socket(d, t, p); if (cl_net_log()) fprintf(stderr, "[net] socket(%d, %d, %d) = %d errno %d\n", d, t, p, r, r < 0 ? errno : 0); return r; }
+/* On Intel the raw socket is an end of the engine's socket pair (src/intel/net.c), and what Tiger's kernel extension would do is done there. */
+#include <sys/uio.h>
+static int cl_net_fd(void) { static int v = -2; if (v == -2) { const char *e = dlsym(RTLD_DEFAULT, "classicus_picture_diff") ? getenv("CLASSICUS_NET_FD") : 0; v = e ? atoi(e) : -1; } return v; }
+static char cl_net_is[1024];      /* these descriptors are copies of it */
+#define CL_NET(s) ((s) >= 0 && (s) < 1024 && cl_net_is[s])
+static void cl_net_reserve(int proto, int on, int port)     /* Mac OS 9 has a port: tell the engine, which listens there. Ephemeral ones are for outgoing connections. */
+{
+    unsigned char f[18] = { 0 }; if (port <= 0 || port >= 49152) return;
+    f[12] = 0x88; f[13] = 0xb5; f[14] = proto; f[15] = on; f[16] = port >> 8; f[17] = port; send(cl_net_fd(), f, sizeof f, 0);
+}
+static int cl_socket(int d, int t, int p)
+{
+    int r;
+    if (d == 27 && cl_net_fd() >= 0) { char b[2048]; while (recv(cl_net_fd(), b, sizeof b, MSG_DONTWAIT) > 0) ; r = dup(cl_net_fd()); if (r >= 0 && r < 1024) cl_net_is[r] = 1; }
+    else r = socket(d, t, p);
+    if (cl_net_log()) fprintf(stderr, "[net] socket(%d, %d, %d) = %d errno %d\n", d, t, p, r, r < 0 ? errno : 0); return r;
+}
 DYLD_INTERPOSE(cl_socket, socket)
-static int cl_bind(int s, const struct sockaddr *a, socklen_t l) { int r = bind(s, a, l); if (cl_net_log()) { char b[40] = ""; int i; for (i = 0; i < (int)l && i < 16; i++) sprintf(b + i * 2, "%02x", ((unsigned char *)a)[i]); fprintf(stderr, "[net] bind(%d, %s, %d) = %d errno %d\n", s, b, (int)l, r, r < 0 ? errno : 0); } return r; }
+static int cl_bind(int s, const struct sockaddr *a, socklen_t l) { int r = CL_NET(s) ? 0 : bind(s, a, l); if (cl_net_log()) { char b[40] = ""; int i; for (i = 0; i < (int)l && i < 16; i++) sprintf(b + i * 2, "%02x", ((unsigned char *)a)[i]); fprintf(stderr, "[net] bind(%d, %s, %d) = %d errno %d\n", s, b, (int)l, r, r < 0 ? errno : 0); } return r; }
 DYLD_INTERPOSE(cl_bind, bind)
-static int cl_setsockopt(int s, int lv, int nm, const void *v, socklen_t l) { int r = setsockopt(s, lv, nm, v, l); if (cl_net_log()) fprintf(stderr, "[net] setsockopt(%d, %d, %d, len %d) = %d errno %d\n", s, lv, nm, (int)l, r, r < 0 ? errno : 0); return r; }
+static int cl_setsockopt(int s, int lv, int nm, const void *v, socklen_t l)
+{
+    int r = 0;
+    if (cl_net_log()) { char b[80] = ""; int i; for (i = 0; v && i < (int)l && i < 28; i++) sprintf(b + strlen(b), "%s%02x", i & 3 ? "" : " ", ((unsigned char *)v)[i]); fprintf(stderr, "[net] setsockopt(%d, %d, 0x%x,%s)\n", s, lv, nm, b); }
+    if (!CL_NET(s)) r = setsockopt(s, lv, nm, v, l);
+    else if ((nm == 0x10a1 || nm == 0x10a2) && l >= 28) {   /* reserve, release a port */
+        UInt32 *w = (UInt32 *)v; static UInt16 next = 49152 + 700; int port = w[2] & 0xffff, proto = w[4];
+        if (nm == 0x10a1) { if (!port) { port = next++; if (next < 49152 || next > 65000) next = 49852; w[2] = (w[2] & 0xffff0000) | port; } cl_net_reserve(proto, 1, port); } else cl_net_reserve(proto, 0, port);
+    }
+    if (cl_net_log()) fprintf(stderr, "[net]   = %d errno %d\n", r, r < 0 ? errno : 0); return r;
+}
 DYLD_INTERPOSE(cl_setsockopt, setsockopt)
-static int cl_ioctl(int fd, unsigned long req, char *arg) { int r = ioctl(fd, req, arg); if (cl_net_log() && (r < 0 || ((req >> 8) & 0xff) != 't')) fprintf(stderr, "[net] ioctl(%d, %08lx) = %d errno %d\n", fd, req, r, r < 0 ? errno : 0); return r; }
+static int cl_ioctl(int fd, unsigned long req, char *arg)
+{
+    int r = CL_NET(fd) && ((req >> 8) & 0xff) == 'i' ? 0 : ioctl(fd, req, arg);      /* multicast addresses: everything comes anyway */
+    if (cl_net_log() && (r < 0 || ((req >> 8) & 0xff) != 't')) fprintf(stderr, "[net] ioctl(%d, %08lx) = %d errno %d\n", fd, req, r, r < 0 ? errno : 0); return r;
+}
 DYLD_INTERPOSE(cl_ioctl, ioctl)
+static ssize_t cl_sendmsg(int s, const struct msghdr *m, int fl)
+{
+    ssize_t r; struct msghdr c; size_t n = 0; int i;
+    if (!CL_NET(s)) return sendmsg(s, m, fl);
+    c = *m; c.msg_name = 0; c.msg_namelen = 0; c.msg_control = 0; c.msg_controllen = 0; for (i = 0; i < (int)m->msg_iovlen; i++) n += m->msg_iov[i].iov_len;
+    r = sendmsg(s, &c, MSG_DONTWAIT); return r < 0 ? (ssize_t)n : r;             /* the net loses packets, too */
+}
+DYLD_INTERPOSE(cl_sendmsg, sendmsg)
+static int cl_close(int s) { if (CL_NET(s)) cl_net_is[s] = 0; return close(s); }
+DYLD_INTERPOSE(cl_close, close)
 extern OSStatus AESendWithMach(long,long,long,long,long,long,long,long);
 /* PSNs in incoming events (the sender's), as TBE and Mac OS 9 know them */
 static OSErr cl_AEGetAttributePtr(const AppleEvent *ae, AEKeyword k, DescType want, DescType *got, void *p, Size max, Size *sz)
 {
     DescType t = 0; OSErr e = AEGetAttributePtr(ae, k, want, &t, p, max, sz);
     if (got) *got = t;
+    if (!e && k == keyReturnIDAttr && p && max >= 4) cl_whole_return_id(ae, p);
     if (!e && t == typeProcessSerialNumber && p && max >= 8) cl_psn_out((long)p);
     return e;
 }
@@ -2757,12 +4074,17 @@ static OSStatus cl_AESendWithMach(long a,long b,long c,long d,long e,long f,long
     return AESendWithMach(a,b,c,d,e,f,g,h);
 }
 DYLD_INTERPOSE(cl_AESendWithMach, AESendWithMach)
+static int cl_no_altivec(void)
+{
+    static int off = -1;
+    if (off < 0) { const char *v = cfg_get("CLASSICUS_NO_ALTIVEC"); off = v ? atoi(v) : 0; if (dlsym(RTLD_DEFAULT, "classicus_picture_diff") && getenv("CLASSICUS_G4") && atoi(getenv("CLASSICUS_G4"))) off = 0; }
+    return off;
+}
 /* Experiment / workaround: hide AltiVec from Mac OS 9 (CLASSICUS_NO_ALTIVEC=1): TBE builds Mac OS 9's device tree
    from the host's; drop the cpu "altivec" property. */
 static CFTypeRef cl_IORegistryEntryCreateCFProperty(io_registry_entry_t e, CFStringRef key, CFAllocatorRef al, IOOptionBits o)
 {
-    static int off = -1;
-    if (off < 0) { const char *v = cfg_get("CLASSICUS_NO_ALTIVEC"); off = v ? atoi(v) : 0; }
+    int off = cl_no_altivec();
     if (cfg_get("CLASSICUS_IOREG_LOG") && key) { char k[64] = ""; CFStringGetCString(key, k, sizeof k, kCFStringEncodingUTF8); fprintf(stderr, "[ioreg] property %s\n", k); }
     if (off >= 2 && key && CFStringCompare(key, CFSTR("cpu-version"), 0) == kCFCompareEqualTo) {
         /* NO_ALTIVEC=2: also present the CPU as a 750 (G3), so Mac OS 9 cannot infer AltiVec from the PVR */
@@ -2774,7 +4096,6 @@ static CFTypeRef cl_IORegistryEntryCreateCFProperty(io_registry_entry_t e, CFStr
     return IORegistryEntryCreateCFProperty(e, key, al, o);
 }
 DYLD_INTERPOSE(cl_IORegistryEntryCreateCFProperty, IORegistryEntryCreateCFProperty)
-static int cl_no_altivec(void) { static int off = -1; if (off < 0) { const char *v = cfg_get("CLASSICUS_NO_ALTIVEC"); off = v ? atoi(v) : 0; } return off; }
 static kern_return_t cl_IORegistryEntryCreateCFProperties(io_registry_entry_t e, CFMutableDictionaryRef *p, CFAllocatorRef al, IOOptionBits o)
 {
     kern_return_t r = IORegistryEntryCreateCFProperties(e, p, al, o);
@@ -2834,7 +4155,7 @@ static int cl_is_105(void);
 static void classicus_fix_pil(void)
 {
     const char *v = cfg_get("CLASSICUS_NO_FB_ACCEL"); bal_fn *p = (bal_fn *)(PIL_BASE + 4 * 28);
-    if (!(v ? atoi(v) : cl_is_105())) return;
+    if (!(v ? atoi(v) : cl_own_gfx())) return;
     if ((unsigned long)*p != 0x5e0604acUL) { fprintf(stderr, "[classicus] PIL #28 = 0x%lx, not patched\n", (unsigned long)*p); return; }
     *p = (bal_fn)pil_no_fb_open;
 }
@@ -2898,14 +4219,268 @@ static long h_mdget(long a,long b,long c,long d,long e,long f,long g,long h)
 { long r = o_mdget(a,b,c,d,e,f,g,h); static int n; if (cl_mlog() && n++ < cl_mlog()) { fprintf(stderr, "[mouse] BALMouseDataGet(%lx, %lx, %lx, %lx) = %ld\n", a, b, c, d, r); if (a > 0x1000) dump_mem("mouse data a", a, 32); if (b > 0x1000) dump_mem("mouse data b", b, 32); } return r; }
 static long h_mmove(long a,long b,long c,long d,long e,long f,long g,long h)
 { long r = o_mmove(a,b,c,d,e,f,g,h); static int n; if (cl_mlog() && n++ < cl_mlog()) fprintf(stderr, "[mouse] BALMouseMoveCheck(%lx, %lx, %lx) = %ld\n", a, b, c, r); return r; }
+/* how a job gets out: LaserWriter 8 opens it, as a TEXT file, with the printer's own little application in ~/Library/Printers */
+static void cl_printer_proxy(Collection c, PMPrinter pr)
+{
+    CFURLRef (*make)(PMPrinter, long, long) = (CFURLRef (*)(PMPrinter, long, long))dlsym(RTLD_DEFAULT, "PJCPrinterProxyCreateURL"); CFURLRef u, x = NULL; CFBundleRef b; FSRef r; AliasHandle a = NULL;
+    static unsigned char d[0x410]; long all = -1; char no = 0; CFStringRef t;
+    if (!make || !(u = make(pr, 0, 1))) { fprintf(stderr, "[print] no application for this printer\n"); return; }
+    if ((b = CFBundleCreate(NULL, u))) { x = CFBundleCopyExecutableURL(b); CFRelease(b); }
+    CFRelease(u); if (!x) return; u = CFURLCopyAbsoluteURL(x); CFRelease(x); t = CFURLGetString(u);
+    memset(d, 0, sizeof d); memcpy(d, "prxy\004TEXT", 9); CFStringGetPascalString(t, d + 0x304, 0x100, kCFStringEncodingUTF8);
+    AddCollectionItem(c, 'pslv', 1, 4, &all); AddCollectionItem(c, 'bnok', 1, 1, &no); AddCollectionItem(c, 'jobt', 1, 1, &no); AddCollectionItem(c, 'CsDs', 1, sizeof d, d);
+    if (CFURLGetFSRef(u, &r) && !FSNewAliasMinimal(&r, &a) && a) { HLock((Handle)a); AddCollectionItem(c, 'TGap', 1, GetHandleSize((Handle)a), *a); DisposeHandle((Handle)a); }
+    CFRelease(u);
+}
+/* PrintCore (and we) put the printers into "Printing Prefs", "LaserWriter 8 Prefs". In another language those have other names, which are in PrintingLib and
+   LaserWriter 8, and that LaserWriter 8 doesn't look into the English ones: give it the records, too. */
+static int cl_res_name(FSRef *ext, const char *file, short id, char *out, size_t n)
+{
+    char p[1024]; FSRef r; SInt64 size; short f; UInt32 len = 0; unsigned char *b; CFStringRef c; int ok = 0;
+    if (FSRefMakePath(ext, (UInt8 *)p, sizeof p)) return 0; strlcat(p, "/", sizeof p); strlcat(p, file, sizeof p);
+    if (FSPathMakeRef((UInt8 *)p, &r, 0) || (f = cl_open_rsrc(&r, &size)) == -1) return 0;
+    if ((b = cl_rsrc(f, size, 'STR ', id, &len))) {
+        if (len > 1 && b[0] && b[0] < len && (c = CFStringCreateWithBytes(0, b + 1, b[0], cl_os9_enc, false))) { ok = CFStringGetFileSystemRepresentation(c, out, n) && !strchr(out, '/'); CFRelease(c); }
+        free(b); }
+    FSCloseFork(f); return ok;
+}
+static void cl_own_print_prefs(void)
+{
+    static const OSType PINF = 'pinf'; char pref[1024], en[1200], own[1200], d[256], n[256], *leaf; FSRef x, a, b; short fa, fb, i, save = CurResFile(); int done = 0; OSErr e = 0; HFSUniStr255 u, rf; CFStringRef c;
+    if (vf_FSFindFolder((short)0x8006, kExtensionFolderType, 0, &x) || !cl_res_name(&x, "PrintingLib", -8177, d, sizeof d) || !cl_res_name(&x, "LaserWriter 8", -8185, n, sizeof n)) return;
+    if ((!strcmp(d, "Printing Prefs") && !strcmp(n, "LaserWriter 8 Prefs")) || vf_FSFindFolder((short)0x8006, kPreferencesFolderType, 0, &x) || FSRefMakePath(&x, (UInt8 *)pref, sizeof pref)) return;
+    snprintf(en, sizeof en, "%s/Printing Prefs/LaserWriter 8 Prefs", pref); if (FSPathMakeRef((UInt8 *)en, &a, 0)) return;
+    snprintf(own, sizeof own, "%s/%s", pref, d); if (access(own, F_OK)) mkdir(own, 0775);
+    leaf = own + strlen(own); snprintf(leaf, sizeof own - (leaf - own), "/%s", n); FSGetResourceForkName(&rf);
+    if (FSPathMakeRef((UInt8 *)own, &b, 0)) {
+        FSCatalogInfo ci; FSRef dir; memset(&ci, 0, sizeof ci); ((FileInfo *)ci.finderInfo)->fileType = 'pref'; ((FileInfo *)ci.finderInfo)->fileCreator = 'vgrd';
+        *leaf = 0; if (FSPathMakeRef((UInt8 *)own, &dir, 0) || !(c = CFStringCreateWithFileSystemRepresentation(0, n))) return;
+        u.length = CFStringGetLength(c); CFStringGetCharacters(c, CFRangeMake(0, u.length), u.unicode); CFRelease(c);
+        if ((e = FSCreateResourceFile(&dir, u.length, u.unicode, kFSCatInfoFinderInfo, &ci, rf.length, rf.unicode, &b, 0))) { fprintf(stderr, "[print] LaserWriter 8's own preferences: %d\n", e); return; }
+    }
+    if ((fa = FSOpenResFile(&a, fsRdPerm)) == -1) return;
+    if ((fb = FSOpenResFile(&b, fsRdWrPerm)) != -1) {
+        static const OSType kinds[] = { 'PRVR', 'ppds', 'pinf' }; int k;      /* the first is the version: without it LaserWriter 8 starts the file again */
+        for (k = 0; k < 3; k++) for (UseResFile(fa), i = 1; i <= Count1Resources(kinds[k]); i++, UseResFile(fa)) {
+            Handle h = Get1IndResource(kinds[k], i), o; short id; ResType t; Str255 name; if (!h) continue;
+            GetResInfo(h, &id, &t, name); DetachResource(h); UseResFile(fb);
+            if (k < 2) { if (Count1Resources(t)) DisposeHandle(h); else { AddResource(h, t, id, name); WriteResource(h); } continue; }
+            if ((o = Get1NamedResource(PINF, name))) { long z = GetHandleSize(h); SetHandleSize(o, z); if (!MemError()) { memcpy(*o, *h, z); ChangedResource(o); WriteResource(o); done++; } DisposeHandle(h); }
+            else { AddResource(h, PINF, Unique1ID(PINF), name); WriteResource(h); done++; }
+        }
+        e = ResError(); CloseResFile(fb);
+    } else e = ResError();
+    CloseResFile(fa); UseResFile(save); fprintf(stderr, "[print] %d printer(s) in LaserWriter 8's preferences in Mac OS 9's language (%d)\n", done, e);
+}
+/* The chosen driver, in the System file. A new System Folder may have none until someone opens the Chooser: "Please use the Chooser to select a printer". */
+static void cl_choose_driver(void)
+{
+    static const OSType ALIS = 'alis'; short vref, file, save = CurResFile(); long dir; FSSpec lw; FSRef sp; Handle h; AliasHandle al = NULL; OSErr e = 0; char sys[1024];
+    classic_sysfolder_path(sys, sizeof sys); if (cl_nnfd < 0) cl_read_nfd(sys);
+    if (vf_FindFolder((short)0x8006, kExtensionFolderType, 0, &vref, &dir) || FSMakeFSSpec(vref, dir, (unsigned char *)"\015LaserWriter 8", &lw)) return;
+    if (!cl_system_file(sys, &sp) || (file = FSOpenResFile(&sp, fsRdWrPerm)) == -1) return;
+    if (!Get1Resource('STR ', -8192) && (h = NewHandle(14))) {
+        memcpy(*h, "\015LaserWriter 8", 14); AddResource(h, 'STR ', -8192, (unsigned char *)"\0"); WriteResource(h); e = ResError();
+        if (!e && !Get1Resource(ALIS, -8192) && !NewAlias(NULL, &lw, &al) && al) { AddResource((Handle)al, ALIS, -8192, (unsigned char *)"\0"); WriteResource((Handle)al); e = ResError(); }
+        fprintf(stderr, "[print] LaserWriter 8 is the chosen printer driver now (%d)\n", e);
+    }
+    CloseResFile(file); UseResFile(save);
+}
+__attribute__((visibility("default"))) void classicus_choose_driver(void) { cl_choose_driver(); cl_own_print_prefs(); }     /* after a printer was added, on an Intel Mac */
+/* PowerPC Macs: PrintCore adds it. Mac OS 9 has its System file open by then, so the driver was chosen as Classic started. */
+static long cl_CPLAddPrinterToClassic(long a, long b, long c, long d)
+{
+    static long (*o)(long, long, long, long); long r; if (!o) o = (long (*)(long, long, long, long))dlsym(RTLD_DEFAULT, "CPLAddPrinterToClassic");
+    r = o ? o(a, b, c, d) : -1; if (o && !r) cl_own_print_prefs(); return r;
+}
+__attribute__((used)) static struct cl_rebind _rb_cpladd __attribute__((section("__DATA,__cl_rebind"))) = { "_CPLAddPrinterToClassic", (void *)&cl_CPLAddPrinterToClassic };
+/* ---- the printers of Mac OS X in Mac OS 9's LaserWriter 8 ----
+   For each printer, TBE calls CPLAddPrinterToClassic of PrintCore, which 10.6 no longer has. This does the same (after 10.5's):
+   the printer becomes a record in "LaserWriter 8 Prefs" and the chosen one of LaserWriter 8. The record is a flattened
+   collection with the CUPS queue, the PPD file and the "PAPA", LaserWriter 8's address of a printer: name, type and zone, here
+   the special zone =Cst, whose jobs go to Mac OS X. rhost.dylib calls this. */
+static void cl_pcat(unsigned char *d, const unsigned char *a, int max) { int n = a[0]; if (d[0] + n > max) n = max - d[0]; memcpy(d + 1 + d[0], a + 1, n); d[0] += n; }
+__attribute__((visibility("default"))) long classicus_add_printer(CFStringRef id)
+{
+    static const unsigned char tags[] = { 'T','A','G','S', 0,2, 0,2, 'T','Y','P','E', 0,4, '=','C','s','t' }; static const OSType PINF = 'pinf', PAPA = 'PAPA';
+    unsigned char papa[0x400], name[256] = "", key[256] = "\0"; char queue[256], path[512]; short vref, file = -1, save = CurResFile(); long dir; OSErr e; FSRef ref; FSSpec sp; Collection c; Handle h; PMPrinter pr; int n;
+    struct { short a; unsigned char one, x, two, y; FSSpec ppd; } __attribute__((packed)) ppd; char ppdbuf[0x4c];
+    if (cl_nnfd < 0) { classic_sysfolder_path(path, sizeof path); cl_read_nfd(path); }
+    if (!id || !CFStringGetCString(id, queue, sizeof queue, kCFStringEncodingUTF8)) return -1;
+    if (!(pr = PMPrinterCreateFromPrinterID(id))) return -1;
+    { CFStringRef nm = PMPrinterGetName(pr); CFMutableStringRef m = CFStringCreateMutableCopy(NULL, 0, nm ? nm : id);     /* 31 characters Mac OS 9 has */
+      if (CFStringGetLength(m) > 31) CFStringDelete(m, CFRangeMake(31, CFStringGetLength(m) - 31));
+      CFStringFindAndReplace(m, CFSTR(":"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(m)), 0);
+      { CFDataRef d = CFStringCreateExternalRepresentation(NULL, m, cl_os9_enc, '?'); n = d ? CFDataGetLength(d) : 0; if (n > 31) n = 31; name[0] = n; if (d) { memcpy(name + 1, CFDataGetBytePtr(d), n); CFRelease(d); } } CFRelease(m); }
+    if (!name[0]) return -1;
+    memset(papa, 0, sizeof papa); memcpy(papa, name, name[0] + 1); n = name[0] + 1; memcpy(papa + n, "\013LaserWriter\004=Cst", 17); n += 17; memcpy(papa + 0x68, tags, sizeof tags);
+    cl_pcat(key, name, 98); cl_pcat(key, (const unsigned char *)"\022:LaserWriter:=Cst", 98); key[0] = name[0] + 17;
+    memset(ppdbuf, 0, sizeof ppdbuf); snprintf(path, sizeof path, "/private/etc/cups/ppd/%s.ppd", queue);
+    if ((e = FSPathMakeRef((UInt8 *)path, &ref, NULL)) || (e = FSGetCatalogInfo(&ref, kFSCatInfoNone, NULL, NULL, &sp, NULL))) { fprintf(stderr, "[print] %s has no PPD (%d)\n", queue, e); return e; }
+    memset(&ppd, 0, sizeof ppd); ppd.a = sp.vRefNum; ppd.one = ppd.two = 1; ppd.ppd = sp; memcpy(ppdbuf, &ppd, sizeof ppd < sizeof ppdbuf ? sizeof ppd : sizeof ppdbuf);
+    if ((e = vf_FindFolder((short)0x8006, kPreferencesFolderType, 1, &vref, &dir))) { fprintf(stderr, "[print] Mac OS 9's Preferences: %d\n", e); return e; }
+    { CInfoPBRec pb; Str255 nm = "\016Printing Prefs"; long d2 = 0; memset(&pb, 0, sizeof pb); pb.dirInfo.ioNamePtr = nm; pb.dirInfo.ioVRefNum = vref; pb.dirInfo.ioDrDirID = dir;
+      if ((e = PBGetCatInfoSync(&pb)) == noErr) d2 = pb.dirInfo.ioDrDirID; else e = DirCreate(vref, dir, (unsigned char *)"\016Printing Prefs", &d2);
+      if (e) { fprintf(stderr, "[print] Printing Prefs: %d\n", e); return e; } dir = d2; }
+    if ((e = FSMakeFSSpec(vref, dir, (unsigned char *)"\023LaserWriter 8 Prefs", &sp)) == fnfErr) { FSpCreateResFile(&sp, 'vgrd', 'pref', smSystemScript); e = ResError(); }
+    if (e || (file = FSpOpenResFile(&sp, fsRdWrPerm)) == -1) { e = e ? e : ResError(); fprintf(stderr, "[print] LaserWriter 8 Prefs: %d\n", e); return e; }
+    c = NewCollection(); cl_printer_proxy(c, pr); PMRelease(pr);
+    AddCollectionItem(c, 'QNTG', 1, strlen(queue), queue); AddCollectionItem(c, 'ppd ', 1, sizeof ppdbuf, ppdbuf);
+    AddCollectionItem(c, 'papa', 2, sizeof papa, papa); AddCollectionItem(c, 'papa', 1, n, papa);
+    if (!(h = Get1NamedResource(PINF, key))) { h = NewHandle(0); AddResource(h, PINF, Unique1ID(PINF), key); }
+    FlattenCollectionToHdl(c, h); ChangedResource(h); WriteResource(h); e = ResError(); DisposeCollection(c); CloseResFile(file);
+    /* the chosen printer: in LaserWriter 8 itself */
+    if (!vf_FindFolder((short)0x8006, kExtensionFolderType, 0, &vref, &dir) && !FSMakeFSSpec(vref, dir, (unsigned char *)"\015LaserWriter 8", &sp) && (file = FSpOpenResFile(&sp, fsRdWrPerm)) != -1) {
+        if ((h = Get1Resource(PAPA, -8192))) { long z = GetHandleSize(h); memset(*h, 0, z); memcpy(*h, papa, z < 0x400 ? z : 0x400); ChangedResource(h); WriteResource(h); }
+        if ((h = Get1Resource('STR ', -4090)) && GetHandleSize(h) >= 5) { memcpy(*h, "\004=Cst", 5); ChangedResource(h); WriteResource(h); }
+        CloseResFile(file);
+    }
+    UseResFile(save);
+    fprintf(stderr, "[print] Mac OS 9 has the printer \"%.*s\" (%s): %d\n", name[0], name + 1, queue, e);
+    return e;
+}
+/* ---- finished File Manager calls on their way back to Mac OS 9 ----
+   TBE carries out Mac OS 9's File Manager calls in a thread of its own. That thread puts each finished asynchronous call
+   in a list and raises an interrupt; Mac OS 9 takes one call out of the list for each interrupt and gives the list's
+   element back in a second list. Neither list is locked: Mac OS 9 only turns its interrupts off, which was enough while one
+   processor ran both. With two, both may change a list at the same moment; the finished call is lost, and Mac OS 9's File
+   Manager waits for ever. So the elements come from a ring of our own (the list of free ones is ignored), and Mac OS 9's
+   list never holds more than one: only we change it when it is empty, only Mac OS 9 when it is not. The rest waits here. */
+typedef struct cl_fse { struct cl_fse *volatile next; long result; void *pb; struct cl_fse *mine; } cl_fse;     /* TBE's element (12 bytes), and ours */
+typedef struct { long interrupt, port; cl_fse *volatile done; cl_fse *volatile spare; } cl_fsq;
+static pthread_mutex_t cl_fs_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cl_fs_cv = PTHREAD_COND_INITIALIZER;
+static cl_fse *cl_fs_first, *cl_fs_last; static cl_fsq *cl_fs_q; static volatile unsigned long cl_fs_count;
+static unsigned long cl_files_ext(void) { return cl_fs_count; }
+#define CL_FS_SIGNAL(q) ((void (*)(long))0x5e0113e0)((q)->interrupt)
+static cl_fse *cl_fs_element(cl_fsq *q)
+{
+    static cl_fse *ring; static int n; cl_fse *e;       /* one thread calls this */
+    if (!ring) { ring = malloc(2048 * sizeof *ring); if (!ring) return NULL; memset(ring, 0, 2048 * sizeof *ring); }      /* not static: Classicus's processor for Intel Macs sees a page's copy from before the first change */
+    e = &ring[n++ & 2047]; e->next = NULL; return e;
+}
+static void *cl_fs_feeder(void *a)
+{
+    int waits = 0; pthread_mutex_lock(&cl_fs_mu);
+    for (;;) {
+        cl_fsq *q = cl_fs_q; cl_fse *e = cl_fs_first;
+        if (!e) { pthread_cond_wait(&cl_fs_cv, &cl_fs_mu); waits = 0; continue; }
+        if (!q->done) { if (!(cl_fs_first = e->mine)) cl_fs_last = NULL; __asm__ volatile ("sync"); q->done = e; waits = -1; }
+        pthread_mutex_unlock(&cl_fs_mu);
+        if (++waits % 100 == 0) CL_FS_SIGNAL(q);
+        usleep(waits < 200 ? 50 : 1000);
+        pthread_mutex_lock(&cl_fs_mu);
+    }
+    return a;
+}
+static void cl_fs_finished(cl_fse *e, cl_fsq *q)       /* the caller then raises the interrupt */
+{
+    static int started; pthread_mutex_lock(&cl_fs_mu); cl_fs_q = q; e->next = NULL; e->mine = NULL;
+    if (!cl_fs_first && !q->done) { __asm__ volatile ("sync"); q->done = e; CL_FS_SIGNAL(q); }
+    else {
+        if (cl_fs_last) cl_fs_last->mine = e; else cl_fs_first = e;
+        cl_fs_last = e; if (!started) { pthread_t t; started = 1; pthread_create(&t, NULL, cl_fs_feeder, NULL); pthread_detach(t); }
+        pthread_cond_signal(&cl_fs_cv);
+    }
+    cl_fs_count++; pthread_mutex_unlock(&cl_fs_mu);
+}
+static void cl_replace(unsigned long at, unsigned long w0, unsigned long w1, void *with, const char *name)      /* a function of TBE by one of ours */
+{
+    unsigned long *p = (unsigned long *)at, t = (unsigned long)with;
+    if (p[0] != w0 || p[1] != w1) { fprintf(stderr, "[classicus] %s: unexpected code, not replaced\n", name); return; }
+    if (vm_protect(mach_task_self(), at & ~4095UL, 4096, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY)) { fprintf(stderr, "[classicus] %s: can't be replaced\n", name); return; }
+    p[0] = 0x3d800000 | t >> 16; p[1] = 0x618c0000 | (t & 0xffff); p[2] = 0x7d8903a6; p[3] = 0x4e800420;      /* lis r12; ori r12; mtctr r12; bctr */
+    sys_icache_invalidate(p, 16); vm_protect(mach_task_self(), at & ~4095UL, 4096, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+}
+/* That thread gave Mac OS X's File Manager the parameter block of the Mac OS 9 program itself, and Mac OS X writes ioResult,
+   "finished", when its part is done. Mac OS 9's File Manager still has its own part to do then, but a program that looks at
+   ioResult (Mac OS 9's Finder does) goes on, and uses the memory of the block, or the block itself for the next call: its
+   File Manager hangs or loops. With one processor nobody could look in between. So Mac OS X gets a copy, and only what it
+   changed goes back, except ioResult, which Mac OS 9's File Manager sets. */
+extern long cl_fs_do_tbe(void *pb, long b, long c);
+asm (".text\n .align 2\n .globl _cl_fs_do_tbe\n_cl_fs_do_tbe:\n mflr r2\n stmw r29,-12(r1)\n stw r2,8(r1)\n"       /* the first instructions of TBE's function, and on to the rest */
+     " lis r12,0x5e02\n ori r12,r12,0x1c64\n mtctr r12\n or. r2,r3,r3\n bctr\n");
+static int cl_fs_name(const unsigned char *pb, unsigned char *n)
+{ vm_address_t a = *(vm_address_t *)(pb + 18); vm_size_t g = 0; return a > 0x1000 && !vm_read_overwrite(mach_task_self(), a, 32, (vm_address_t)n, &g) && g == 32 && n[0] && n[0] < 32; }
+static int cl_in_extensions(UInt32 dir)
+{
+    static UInt32 ext; if (!ext) { FSRef r; FSCatalogInfo ci; ext = 1; if (!vf_FSFindFolder((short)0x8006, kExtensionFolderType, 0, &r) && !FSGetCatalogInfo(&r, kFSCatInfoNodeID, &ci, 0, 0, 0)) ext = ci.nodeID; }
+    return dir == ext;
+}
+static long cl_fs_do(unsigned char *pb, long b, long c)
+{
+    unsigned char was[256], now[256] __attribute__((aligned(16))); vm_size_t n = 0; long r; int i;
+    if (!pb || vm_read_overwrite(mach_task_self(), (vm_address_t)pb, sizeof was, (vm_address_t)was, &n) || n != sizeof was) return cl_fs_do_tbe(pb, b, c);
+    memcpy(now, was, sizeof now);
+    r = cl_fs_do_tbe(now, b, c);
+    /* what Desktop PrintMonitor is called in this language, for cl_no_desktop_printers: the old PrintMonitor has the same type and creator, but no data fork */
+    if (!r && *(OSType *)(now + 36) == 'prmt' && *(OSType *)(now + 32) == 'APPL' && *(UInt16 *)(now + 6) == 0x0209 && (*(UInt16 *)(now + 54) || *(UInt16 *)(now + 56)) && cl_in_extensions(*(UInt32 *)(now + 100))) {
+        unsigned char nm[32]; if (cl_fs_name(now, nm)) memcpy(cl_dtp_name, nm, 32); }
+    if (cfg_get("CLASSICUS_FS_LOG")) { static int k; if (k++ < atoi(cfg_get("CLASSICUS_FS_LOG"))) {
+        fprintf(stderr, "[fsdo] %lx %lx %lx r=%lx", (unsigned long)pb, b, c, r); for (i = 0; i < 240; i += 2) fprintf(stderr, "%s%04x", i % 4 ? "" : " ", *(unsigned short *)(now + i)); fputc('\n', stderr); } }
+    for (i = 0; i < 256; i++) if (now[i] != was[i] && i != 16 && i != 17) ((volatile unsigned char *)pb)[i] = now[i];
+    return r;
+}
+/* On a Mac with one processor a call is finished when Mac OS 9 goes on, unless the disk is slow: TBE's thread has a higher
+   priority and runs at once. Mac OS 9's Finder needs that too: a thread of it looks whether its call is finished and goes to
+   sleep if not, and a call that is finished between the two leaves it asleep. So Mac OS 9 waits here, for some milliseconds. */
+static bal_fn o_fsd1;
+static long h_fsd1(long a, long b, long c, long pb, long e, long f, long g, long h)
+{
+    unsigned long n = cl_fs_count; volatile short *result = (volatile short *)(pb + 16); long r = o_fsd1(a, b, c, pb, e, f, g, h); uint64_t t0 = 0, t; static double ms; int k = 0;
+    if (!ms) { mach_timebase_info_data_t i; mach_timebase_info(&i); ms = 1e6 * i.denom / i.numer; }
+    while (pb && *result == 1 && cl_fs_count == n) {
+        t = mach_absolute_time(); if (!t0) t0 = t;
+        if (t - t0 > 8 * ms) break;
+        if (++k > 300) usleep(100); else swtch_pri(0);
+    }
+    return r;
+}
+/* TBE's timed wait. The one for a day is Classic's sleep (IntervalUntilSleep minutes without an application): the file
+   /tmp/classicus-<uid>.asleep is there meanwhile, for the preference pane and the menu. */
+static long cl_sem_wait(long sem, long *t)
+{
+    mach_timespec_t w; long r; int naps = t[0] >= 86400 && CL_ASLEEP;
+    w.tv_sec = t[0]; w.tv_nsec = t[1];
+    if (naps) { int fd; cl_as_user(); fd = open(cl_asleep_path(), O_WRONLY | O_CREAT | O_TRUNC, 0644); cl_as_root(); if (fd >= 0) close(fd); fprintf(stderr, "[classicus] Mac OS 9 sleeps\n"); }
+    if (sem == *(volatile long *)0x5e08db1c) {      /* the thread of Mac OS 9's timers */
+        static uint64_t due; static double ms; uint64_t n = mach_absolute_time(); int lz = cl_lazy;
+        if (!ms) { mach_timebase_info_data_t i; mach_timebase_info(&i); ms = 1e6 * i.denom / i.numer; }
+        if (!lz) due = 0;
+        else { double left; if (!due) due = n + lz * ms; left = due > n ? (due - n) / ms : 0; if (!w.tv_sec && w.tv_nsec < left * 1e6) w.tv_nsec = left * 1e6; }
+        r = semaphore_timedwait(sem, w); if (r) due = 0;
+        return r == 0x31 ? 0x3c : r;
+    }
+    if (!naps && sem == *(volatile long *)0x5e08db64) {      /* Mac OS 9 has nothing to do */
+        uint64_t n = mach_absolute_time(); int lz = cl_lazy;
+        if (lz && !w.tv_sec && w.tv_nsec < lz * 1000000) w.tv_nsec = lz * 1000000;
+        r = semaphore_timedwait(sem, w); cl_idled += mach_absolute_time() - n; return r == 0x31 ? 0x3c : r;
+    }
+    r = semaphore_timedwait(sem, w);
+    if (naps) { cl_as_user(); unlink(cl_asleep_path()); cl_as_root(); fprintf(stderr, "[classicus] Mac OS 9 wakes up\n"); }
+    return r == 0x31 ? 0x3c : r;      /* KERN_OPERATION_TIMED_OUT: ETIMEDOUT */
+}
+static void cl_fs_queue_fix(void)
+{
+    if (cl_low_on()) {      /* the size of a colour's number, for fewer than 256 colours: that of a pixel, not 8 */
+        unsigned long *p = (unsigned long *)0x5e04ce54;
+        if (p[0] == 0x38e00008 && !vm_protect(mach_task_self(), (vm_address_t)p & ~4095UL, 4096, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY)) { p[0] = 0x7c671b78; sys_icache_invalidate(p, 4); vm_protect(mach_task_self(), (vm_address_t)p & ~4095UL, 4096, 0, VM_PROT_READ | VM_PROT_EXECUTE); }
+    }
+    cl_replace(0x5e03175c, 0x7c4802a6, 0x7c862378, cl_sem_wait, "sleep");
+    if (cfg_get("CLASSICUS_OLD_FS_QUEUE")) return;
+    hook_slot(0x5e0820ac, 0x5e01fc48, h_fsd1, &o_fsd1, "BALFSDispatch");
+    cl_replace(0x5e021c54, 0x7c4802a6, 0xbfa1fff4, cl_fs_do, "File Manager calls");
+    cl_replace(0x5e022184, 0x7c621b78, 0x8063000c, cl_fs_element, "File Manager queue element");
+    cl_replace(0x5e0221b4, 0x38400000, 0x90430000, cl_fs_finished, "File Manager queue");
+}
 static void classicus_hook_bal(void)
 {
+    cl_fs_queue_fix();
     if (cfg_get("CLASSICUS_MOUSE_LOG")) { hook_slot(0x5e0824e4, 0x5e0503c4, h_mdget, &o_mdget, "BALMouseDataGet"); hook_slot(0x5e0824dc, 0x5e0504b0, h_mmove, &o_mmove, "BALMouseMoveCheck"); }
     classicus_hook_ic_all();
     classicus_trace_pil();
     hook_slot(0x5e083334, 0x5e03bb18, h_icseed, &o_icseed, "BALICGetSeed");
     hook_slot(0x5e083324, 0x5e03bb04, h_icstart, &o_icstart, "BALICStart");
-    if (cfg_get("CLASSICUS_FS_LOG")) hook_slot(0x5e0820ac, 0x5e01fc48, h_fsd, &o_fsd, "BALFSDispatch");
+    if (cfg_get("CLASSICUS_FS_LOG")) { o_fsd = *(bal_fn *)0x5e0820ac; *(bal_fn *)0x5e0820ac = h_fsd; }
     hook_slot(0x5e082c0c, 0x5e02df10, h_dcs, &o_dcs, "BALDebug_CString"); hook_slot(0x5e082c10, 0x5e02df80, h_dhex, &o_dhex, "BALDebug_HexInt"); hook_slot(0x5e082c14, 0x5e02dfec, h_ddec, &o_ddec, "BALDebug_DecInt"); hook_slot(0x5e082c1c, 0x5e02e0fc, h_dnl, &o_dnl, "BALDebug_NewLine"); hook_slot(0x5e082bfc, 0x5e02de4c, h_dstr, &o_dstr, "BALDebugStr");
     hook_slot(0x5e08211c, 0x5e01ca74, hk_GetStartupDiskFromPrefs, &orig_GetStartupDiskFromPrefs, "BALDiskGetStartupDiskFromPrefs");
     hook_slot(0x5e0828ac, 0x5e053980, hk_ShutDown, &orig_ShutDown, "BALShutDown");
@@ -2935,6 +4510,7 @@ static void classicus_trace_bal(void)
 
 
 #include <pthread.h>
+#include <mach/mach_time.h>
 /* Every CLASSICUS_BAL_SUMMARY seconds, print the BAL slots called since the last summary. */
 static void *bal_summary_thread(void *arg)
 {
@@ -2988,9 +4564,10 @@ __attribute__((constructor)) static void classicus_tbeshim_init(void)
       if (!lsl) {
           e = GetCurrentProcess(&psn);
           /* Make TBE a foreground application so Classic windows can be activated (Dock icon, menu bar). */
-          if (!e && (!cfg_get("CLASSICUS_FOREGROUND") || atoi(cfg_get("CLASSICUS_FOREGROUND"))))
+          if (!e && !cl_tiger() && (!cfg_get("CLASSICUS_FOREGROUND") || atoi(cfg_get("CLASSICUS_FOREGROUND"))))
               cl_become_app(&psn);
       } else fprintf(stderr, "[classicus] launched by LaunchServices (%s)\n", (*_NSGetArgv())[1]); }
+    if (!cl_rosetta()) { cl_as_user(); cl_choose_driver(); cl_as_root(); }
     classicus_rebind();
     classicus_hook_bal();
     classicus_trace_bal();

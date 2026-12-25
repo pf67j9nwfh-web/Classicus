@@ -8,7 +8,7 @@ import struct, sys
 
 LC_SYMTAB, LC_LOAD_DYLIB = 0x2, 0xc
 DYNAMIC_LOOKUP_ORDINAL = 0xfe
-LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_LOAD_WEAK_DYLIB = 0x80000018L
 weak = False
 
 class Error(Exception): pass
@@ -16,7 +16,7 @@ class Error(Exception): pass
 def patch_thin(b, add, want):
     """b: one thin big-endian 32-bit Mach-O; returns it patched (same length)"""
     magic, cpu, sub, ftype, ncmds, sizecmds, flags = struct.unpack('>7I', b[:28])
-    if magic != 0xfeedface: raise Error('not a 32-bit PowerPC Mach-O')
+    if magic != 0xfeedfaceL: raise Error('not a 32-bit PowerPC Mach-O')
     size0 = len(b); off = 28; symoff = None; firstsect = size0; dylibs = []
     for i in range(ncmds):
         cmd, size = struct.unpack('>2I', b[off:off+8])
@@ -27,7 +27,7 @@ def patch_thin(b, add, want):
                 so = off + 56 + 68 * s
                 foff = struct.unpack('>I', b[so+40:so+44])[0]
                 if foff: firstsect = min(firstsect, foff)
-        if cmd in (LC_LOAD_DYLIB, 0x80000018, 0x18):
+        if cmd in (LC_LOAD_DYLIB, 0x80000018L, 0x18):
             n = struct.unpack('>I', b[off+8:off+12])[0]
             dylibs.append(b[off+n:off+size].split('\0')[0])
         off += size
@@ -47,7 +47,7 @@ def patch_thin(b, add, want):
     if add:
         path = add + '\0'
         size = (24 + len(path) + 3) & ~3
-        cmd = struct.pack('>6I', weak and LC_LOAD_WEAK_DYLIB or LC_LOAD_DYLIB, size, 24, 2, 0x10000, 0x10000) + path.ljust(size - 24, '\0')
+        cmd = struct.pack('>6I', weak and LC_LOAD_WEAK_DYLIB or LC_LOAD_DYLIB, size, 24, 2, 0x10000, 0x10000) + path + '\0' * (size - 24 - len(path))
         end = 28 + sizecmds
         if end + size > firstsect or b[end:end+size] != '\0' * size: raise Error('no free space after the load commands')
         b = b[:16] + struct.pack('>2I', ncmds + 1, sizecmds + size) + b[24:end] + cmd + b[end+size:]
@@ -55,7 +55,7 @@ def patch_thin(b, add, want):
     return b
 
 def patch(b, add, want):
-    if struct.unpack('>I', b[:4])[0] != 0xcafebabe: return patch_thin(b, add, want)
+    if struct.unpack('>I', b[:4])[0] != 0xcafebabeL: return patch_thin(b, add, want)
     n = 0
     for i in range(struct.unpack('>I', b[4:8])[0]):
         cpu, sub, off, size, align = struct.unpack('>5I', b[8+20*i:28+20*i])

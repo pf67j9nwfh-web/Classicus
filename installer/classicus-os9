@@ -2,37 +2,84 @@
 """classicus-os9 look <item>    is there a Mac OS 9 to install in it? Prints one line: pkg:<package>, arc:<archive with a package>, arcf:<archive
                              with a System Folder>, sit:, or none
 classicus-os9 find <folder>  the same for an unpacked archive: pkg:<package> or folder:<System Folder>
+classicus-os9 payloads <flat package> <folder>   puts the package's Payload files there, for a Mac OS X without xar (10.4)
 
 Names don't matter, many variants are around. What counts is what is inside: a folder with the Finder and a System or
 Mac OS ROM file next to it. Packages: old and new ones (.pkg, .mpkg, bundles and flat files). Archives: zip and tar, with such
 a package or a System Folder itself. A folder or disk is searched two levels deep."""
-import os, shutil, subprocess, sys, tempfile
+import os, shutil, struct, sys, tempfile, zlib       # Python 2.3 of 10.4 has to do
 
 TAR = ('.tar', '.tgz', '.tar.gz', '.tbz', '.tar.bz2'); SIT = ('.sit', '.sitx', '.hqx', '.bin', '.sea')
 
+def run(a, to):          # the program's output goes to the open file "to"
+    pid = os.fork()
+    if not pid:
+        try:
+            n = os.open('/dev/null', os.O_RDWR); os.dup2(n, 0); os.dup2(to.fileno(), 1); os.dup2(n, 2); os.execv(a[0], a)
+        except OSError: pass
+        os._exit(127)
+    os.waitpid(pid, 0)
 def out(*a):
-    p = subprocess.Popen(a, stdout=subprocess.PIPE, stderr=open('/dev/null', 'w'), stdin=open('/dev/null')); return p.communicate()[0]
+    t = tempfile.TemporaryFile(); run(a, t); t.seek(0); return t.read()
+def ends(l, what): return True in [l.endswith(x) for x in what]
+def flat(p):             # a flat package (xar): [(name, offset, length, compressed)]
+    import xml.dom.minidom
+    f = open(p, 'rb'); h = f.read(28)
+    if h[:4] != 'xar!': return []
+    hs, v, cl, ul, ck = struct.unpack('>HHQQI', h[4:28]); f.seek(hs); heap = hs + cl; r = []
+    def text(e, n):
+        for c in e.childNodes:
+            if c.nodeName == n: return ''.join([x.data for x in c.childNodes if x.nodeType == 3])
+        return ''
+    def go(e, path):
+        for c in e.childNodes:
+            if c.nodeName != 'file': continue
+            n = path + text(c, 'name')
+            for d in c.childNodes:
+                if d.nodeName == 'data':
+                    z = [x.getAttribute('style') for x in d.childNodes if x.nodeName == 'encoding']
+                    r.append((n, heap + int(text(d, 'offset')), int(text(d, 'length')), z and 'gzip' in z[0]))
+            go(c, n + '/')
+    go(xml.dom.minidom.parseString(zlib.decompress(f.read(cl))).getElementsByTagName('toc')[0], ''); return r
+def payloads(p, to):
+    n = 0; f = open(p, 'rb')
+    for name, off, size, z in flat(p):
+        if os.path.basename(name) != 'Payload': continue
+        n += 1; d = os.path.join(to, str(n)); os.mkdir(d); o = open(os.path.join(d, 'Payload'), 'wb'); f.seek(off); u = z and zlib.decompressobj()
+        while size > 0:
+            b = f.read(min(size, 1 << 20)); size -= len(b)
+            if not b: break
+            o.write(u and u.decompress(b) or not u and b or '')
+        o.close()
+    return n
+def flat_names(p):
+    if os.path.exists('/usr/sbin/pkgutil'): return out('/usr/sbin/pkgutil', '--payload-files', p).split('\n')
+    t = tempfile.mkdtemp('', 'classicusos9'); r = []
+    try:
+        for i in range(payloads(p, t)): r += out('/bin/sh', '-c', 'gzip -dc < "$0" | cpio -it', os.path.join(t, str(i + 1), 'Payload')).split('\n')
+    finally: shutil.rmtree(t, True)
+    return r
 def has_os9(names):
-    finder = set(); system = set()
+    finder = {}; system = {}
     for n in names:
         d, b = os.path.split(n.rstrip('/'))
         if '__MACOSX' in d: continue
-        if b == 'Finder': finder.add(d)
-        elif b in ('System', 'Mac OS ROM'): system.add(d)
-    return finder & system
+        if b == 'Finder': finder[d] = 1
+        elif b in ('System', 'Mac OS ROM'): system[d] = 1
+    return [d for d in finder.keys() if d in system]
 def bom_ok(bom): return bool(has_os9(out('/usr/bin/lsbom', '-s', bom).split('\n')))
 def is_pkg(p):
     l = p.lower().rstrip('/')
-    if not l.endswith(('.pkg', '.mpkg')): return False
+    if not ends(l, ('.pkg', '.mpkg')): return False
     if os.path.isdir(p):
         for d, ds, fs in os.walk(p):
             for f in fs:
                 if f.endswith('.bom') and not f.startswith('._') and os.path.getsize(os.path.join(d, f)) > 1000 and bom_ok(os.path.join(d, f)): return True
         return False
-    return bool(has_os9(out('/usr/sbin/pkgutil', '--payload-files', p).split('\n')))
+    return bool(has_os9(flat_names(p)))
 def is_arc(p):
     l = p.lower(); z = l.endswith('.zip')
-    if not os.path.isfile(p) or not (z or l.endswith(TAR)): return False
+    if not os.path.isfile(p) or not (z or ends(l, TAR)): return False
     if z: names = [n.rstrip('\r') for n in out('/usr/bin/unzip', '-Z1', p).split('\n')]
     else: names = out('/usr/bin/tar', 'tf', p).split('\n')
     if has_os9(names): return 'arcf:'
@@ -44,19 +91,20 @@ def is_arc(p):
             f = os.path.join(t, os.path.basename(n)); o = open(f, 'wb')
             if z: a = ['/usr/bin/unzip', '-p', p, n.replace('[', '[[]')]
             else: a = ['/usr/bin/tar', 'xOf', p, n]
-            subprocess.call(a, stdout=o, stderr=open('/dev/null', 'w')); o.close()
+            run(a, o); o.close()
             if n in flat and is_pkg(f) or n in boms and os.path.getsize(f) > 1000 and bom_ok(f): return 'arc:'
             os.remove(f)
     finally: shutil.rmtree(t, True)
     return False
 def ls(p):
-    try: return [os.path.join(p, n) for n in sorted(os.listdir(p)) if not n.startswith('.')]
+    try:
+        names = os.listdir(p); names.sort(); return [os.path.join(p, n) for n in names if not n.startswith('.')]
     except OSError: return []
 def is_sf(p):
     n = os.path.isdir(p) and ls(p) or []; return len(n) < 1000 and bool(has_os9(n))
 def walk(p, depth):     # the item, then what is in it
     yield p
-    if depth and os.path.isdir(p) and not p.lower().endswith(('.pkg', '.mpkg', '.app')) and not os.path.islink(p):
+    if depth and os.path.isdir(p) and not ends(p.lower(), ('.pkg', '.mpkg', '.app')) and not os.path.islink(p):
         for n in ls(p):
             for x in walk(n, depth - 1): yield x
 def look(p):
@@ -66,7 +114,7 @@ def look(p):
     for i in items:
         k = is_arc(i)
         if k: return k + i
-    return os.path.isfile(p) and p.lower().endswith(SIT) and 'sit:' or 'none'
+    return os.path.isfile(p) and ends(p.lower(), SIT) and 'sit:' or 'none'
 def find(p):
     for i in walk(p, 5):
         if is_pkg(i): return 'pkg:' + i
@@ -74,4 +122,5 @@ def find(p):
     return 'none'
 
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] in ('look', 'find'): print {'look': look, 'find': find}[sys.argv[1]](sys.argv[2])
+elif len(sys.argv) == 4 and sys.argv[1] == 'payloads': sys.exit(not payloads(sys.argv[2], sys.argv[3]))
 else: sys.exit(__doc__)

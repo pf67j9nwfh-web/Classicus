@@ -1,5 +1,6 @@
 #!/bin/sh
 LOG=/var/log/classicus_install.log
+case `sw_vers -productVersion` in 10.4|10.4.*) TIGER=1 ;; esac
 S=/Library/Classicus/bin/classicus-setup
 if [ -f /Library/Classicus/Apple.cpgz ] || [ -e "/System/Library/CoreServices/Classic Startup.app/Contents/Resources/TruBlueEnvironment" ]; then
   { date; /bin/sh $S install; } > $LOG 2>&1; r=$?
@@ -9,7 +10,7 @@ fi
 cat $LOG
 # open Setup if something is still to do
 u=`stat -f %Su /dev/console`
-if [ $r = 0 ] && [ "$u" != root ] && [ -z "$COMMAND_LINE_INSTALL" ]; then
+if [ $r = 0 ] && [ -z "$TIGER" ] && [ "$u" != root ] && [ -z "$COMMAND_LINE_INSTALL" ]; then
   if [ ! -e "/System/Library/CoreServices/Classic Startup.app/Contents/MacOS/Classic Startup.tiger" ] || ! ls /*/"Mac OS ROM" /Volumes/*/*/"Mac OS ROM" 2>/dev/null | grep -q .; then
     # open passes the environment on: root's TMPDIR would keep Setup from asking for the password
     unset TMPDIR

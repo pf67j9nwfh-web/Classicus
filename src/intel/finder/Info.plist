@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>English</string>
+	<key>CFBundleExecutable</key><string>Classicus</string>
+	<key>CFBundleIdentifier</key><string>net.classicus.finderhook</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>Classicus</string>
+	<key>CFBundlePackageType</key><string>osax</string>
+	<key>CFBundleVersion</key><string>@VERSION@</string>
+	<key>OSAXHandlers</key>
+	<dict>
+		<key>Events</key>
+		<dict>
+			<key>Clscload</key>
+			<dict><key>Handler</key><string>ClassicusLoad</string><key>ThreadSafe</key><false/><key>Context</key><string>Process</string></dict>
+		</dict>
+	</dict>
+</dict>
+</plist>

@@ -30,7 +30,7 @@
 
 ---
 
-Classicus brings over and patches the Classic Environment from Mac OS X Tiger, so that it runs where Mac OS X itself never had it:
+Classicus ports over and patches the Classic Environment from Mac OS X Tiger on to Intel and PowerPC Macs running Mac OS X Tiger through Mac OS X Snow Leopard:
 
 | Mac | Mac OS X |
 |---|---|
@@ -38,19 +38,18 @@ Classicus brings over and patches the Classic Environment from Mac OS X Tiger, s
 | PowerPC | 10.4 Tiger, which has Classic: Classicus [adds to it](#powerpc-macs-with-tiger) |
 | Intel, 64-bit (Core 2 Duo, Xeon or later) | 10.4 Tiger, 10.5 Leopard, 10.6 Snow Leopard |
 
-One download is for all of them.
+Classicus also adds enhancements for PowerPC Macs running Mac OS X Tiger.  The download package contains support for all five target OS platforms.
 
 It extracts the direct pieces of Classic Environment (TruBlueEnvironment) from and patches them to be able to run
-directly in the same exact integrated manner as you had on Tiger.  This fixes one of my biggest
+directly in the same exact integrated manner as on Tiger.  This fixes one of my biggest
 gripes with running PowerPC Macs on Leopard where you had to choose a trade off in whether or not you wanted the more
 modern (relatively speaking) environment and features of Leopard, or you stick to Tiger if you wanted to still be able
 to run your older Classic applications from Mac OS 9 and before. Wish I could've had this back in the day but better
 late than never.
 
-On Intel Macs Mac OS 9 gets a PowerPC processor of its own: see [Intel Macs](#intel-macs).
+On Intel Macs Mac OS 9 gets an emulated PowerPC processor via a JIT translator: see [Intel Macs](#intel-macs).
 
-Please note that there still may be functionality gaps at this time, but so far every bug that has been found has been
-able to be fixed.
+Please note that there still may be functionality gaps at this time.
 
 ## How it works
 
@@ -72,8 +71,9 @@ able to be fixed.
 
 ### PowerPC Macs with Tiger
 
-Tiger's own Classic does the work there, and Classicus only adds what it learned on the other Macs. In System Preferences > Classic > Advanced:
+Classicus adds the additional functionality found in its ports to PowerPC Macs running Mac OS X Tiger.
 
+ In System Preferences > Classic > Advanced:
 - **Use the Mac OS 9 Finder**: the Finder of the System Folder runs beside Classic Support, with its windows and menus. Choose *Finder* in Mac OS 9's
   application menu, and a window opens. (Apple's hidden preference `UseRealFinder` alone gives error 41.)
 - **Colors in Mac OS 9**: millions, thousands, 256, 16, 4 or black and white. Only Mac OS 9 sees the change, also when a program switches by itself: Mac OS X
@@ -81,7 +81,7 @@ Tiger's own Classic does the work there, and Classicus only adds what it learned
 - **Printer that makes PDF files**: adds Classicus Paper (see [Use](#use)). It asks for an administrator's password. Restart Classic afterwards.
 - Less flicker in Mac OS 9's menus, less work for the processor while Classic waits, and a full-screen program that is forced to quit gives the screen back.
 
-The installer patches `TruBlueEnvironment` and `Classic.prefPane` to load the shim, keeps the originals beside them, and adds `/Library/Classicus`. The shim hooks a
+Classicus patches `TruBlueEnvironment` and `Classic.prefPane` to load the shim, keeps the originals beside them, and adds `/Library/Classicus`. The shim hooks a
 short list of calls there (`CL_TIGER_HOOKS` in `tbeshim.c`); the Dock, the Finder, opening, printing to your other printers and the network stay Apple's. **Uninstall Classicus** puts the
 originals back. `defaults -currentHost write com.apple.Classic ClassicusColors -bool NO` gives the drawing of Classic's windows back to Tiger, without the choice of colours.
 
@@ -90,30 +90,35 @@ originals back. `defaults -currentHost write com.apple.Classic ClassicusColors -
 - One of the Macs in the table above. Tested: a PowerBook G4 and an iMac G5 with 10.5.8, a PowerBook G4 with 10.4.11, a MacBook Pro (Core 2 Duo) with 10.6.8, a white
   MacBook of 2007 (Core 2 Duo) with 10.5.8, and virtual Intel Macs with 10.4.11 and 10.5.8. The first Intel Macs, with a Core Duo or Core Solo, can't run it. That is a
   limit of Classicus, not of Classic or Mac OS X: its engine is a 64-bit program, which keeps the whole 4 GB address space of the PowerPC in its own memory,
-  makes x86-64 code, and uses SSSE3 for AltiVec. There is no 32-bit version, and it hasn't been tried on such a Mac.
-- On Snow Leopard also Rosetta, an optional install of its disc. Tiger and Leopard have it.
-- Mac OS X 10.4 Tiger for PowerPC, any version: the install DVD, a disc image of it, a disk with Tiger, or a Mac that runs
+  makes x86-64 code, and uses SSSE3 for AltiVec. There is no 32-bit version, and it hasn't been tried on such a Mac.  This could be potentially addressed in the future but the viability of emulating it with acceptable performance is currently unknown.
+- On Snow Leopard also Rosetta. If it isn't installed yet, Setup opens a small PowerPC application, and Mac OS X asks whether to install Rosetta. The same application, **Install Rosetta**, is in Extras on the disk image. Rosetta is also an optional install of the Snow Leopard disc. Tiger and Leopard have it by default.
+- Mac OS X 10.4 Tiger for PowerPC, any version: the install DVD or CDs, disc images of them, another partition or disk with Tiger, or a Mac that runs
   Tiger. Classicus takes `Classic Startup.app`, `SharedIP.kext`, `Classic.prefPane` and `Classic.menu` from it. These are the
   same files in 10.4.0 and 10.4.11. Discs that came with Intel Macs don't have them.
 - Mac OS 9.1 or later (tested with 9.2.2): a System Folder on any disk, or an installer package or archive with one.
   It may be in any language. Classic puts files of its own in the System Folder, and Tiger has them in 15: English, French, German, Italian, Spanish, Dutch,
-  Swedish, Danish, Norwegian, Finnish, Portuguese, Japanese, Korean, Simplified and Traditional Chinese. Setup takes all of them from a Tiger install disc, whatever
-  language the disc is in. A Mac OS 9 in another language, such as Polish or Russian, which Apple's Classic refuses, starts with the English files.
-  If Classic says that it can't start with a Mac OS 9 in your language yet, open Setup and choose a Tiger install disc: a disk with Tiger, or an export
+  Swedish, Danish, Norwegian, Finnish, Portuguese, Japanese, Korean, Simplified and Traditional Chinese. Setup takes all of them from a Tiger DVD, whatever
+  language the disc is in. In the set of four CDs, Disc 1 has Classic in English and Disc 2 has the other languages: use both. A Mac OS 9 in another language, such as Polish or Russian, which Apple's Classic refuses, starts with the English files.
+  If Classic says that it can't start with a Mac OS 9 in your language yet, open Setup and choose a Tiger DVD, or Disc 2 of the CDs: a disk with Tiger, or an export
   from it, has only the languages that were installed there. Tested with an original Japanese Mac OS 9.2.2 on Leopard on a PowerBook G4:
-  its Finder, typing with Kotoeri, the clipboard, printing. For the other languages, only with an English Mac OS 9 changed to say that it is in each of them. Classicus's own windows are in English.
+  its Finder, typing with Kotoeri, the clipboard, printing. For the other languages, only with an English Mac OS 9 changed to say that it is in each of them. Classicus's own windows are in English. Several copies of Mac OS 9 in different languages can be on one Mac, each in a System Folder of its own. Choose the one to use in System Preferences > Classic; Classic runs one at a time.
 
 ## Install
 
-Open `Classicus 1.1.dmg`.
+Open `Classicus 1.1.1.dmg`.
 
-- **Intel:** drag **Classicus** to Applications and open it. No administrator is needed: everything goes to the Library folder of your home folder.
-- **PowerPC:** open **Classicus** right on the disk image. It opens the installer it carries, which asks for an administrator's password.
+Open **Classicus** right on the disk image, or drag it to Applications and open it there. Both do the same, on Intel and on PowerPC Macs: opened on the
+disk image, Classicus Setup puts Classicus into Applications itself.
 
-Classicus Setup then does the rest (not on a PowerPC Mac with Tiger, where Classic and Mac OS 9 have to be there already):
+- **Intel:** no administrator is needed: everything goes to the Library folder of your home folder.
+- **PowerPC with Leopard:** Setup asks for an administrator's password when it installs.
+- **PowerPC with Tiger:** Classic and Mac OS 9 have to be there already. Classicus just asks whether to add itself to Classic, and for an administrator's password.
+
+Classicus Setup then goes through these steps:
 
 1. **Tiger**: drop a Tiger DVD, a disc image (`.iso`, `.cdr`, `.dmg`, `.toast`) or a disk with Tiger on the window, or just insert
-   the disc. For a Mac that runs Tiger there is the **Tiger Export Kit** (a button in Setup, and in Extras on the disk image):
+   the disc. A partition or disk of this Mac with Tiger is found by itself; if there are several, choose. From the CDs, Setup needs Disc 1, and Disc 2 too
+   if your Mac OS 9 isn't in English: drop both, or with one CD drive install from Disc 1 first, and Setup asks for Disc 2 at the end. For a Mac that runs Tiger there is the **Tiger Export Kit** (a button in Setup, and in Extras on the disk image):
    copy it there, open *Export from Tiger*, and drop the file it makes on the window.
 2. **Mac OS 9** (optional): Setup looks for System Folders of 9.1 or later on all disks, whatever they are called. If there is one,
    just continue; if there are several, choose. Otherwise drop a Mac OS 9 installer package (`.pkg`, `.mpkg`), a zip or tar archive
@@ -124,8 +129,8 @@ Classicus Setup then does the rest (not on a PowerPC Mac with Tiger, where Class
 
 The first start asks to update files in the System Folder: click Update.
 
-**Updating from 1.0:** Stop Classic, open Classicus on the new disk image and let its installer run, as for a first installation. Mac OS 9, your settings and the files from Tiger stay.
-If your Mac OS 9 isn't in English and 1.0 couldn't start it, open Setup afterwards and choose a Tiger install disc once more: 1.0 took only the languages of your Mac OS X.
+**Updating from 1.0 or 1.1:** Open Classicus on the new disk image and click **Install**. Mac OS 9, your settings and the files from Tiger stay.
+If your Mac OS 9 isn't in English and 1.0 couldn't start it, open Setup afterwards and choose a Tiger DVD, or Disc 2 of the CDs: 1.0 took only the languages of your Mac OS X.
 
 To see Setup again, open Classicus while Classic runs and click **Setup…**.
 
@@ -164,16 +169,13 @@ new one in System Preferences > Classic.
 The disk image is built in two steps, because it has parts for both kinds of Macs:
 
 ```sh
-installer/make_installer.sh     # on a PowerPC Mac with 10.5, Xcode 3 and the 10.4u SDK: build/PowerPC.tgz
-installer/make_release.sh       # on an Intel Mac with 10.6, Xcode 3 and its 10.4u and 10.5 SDKs, with PowerPC.tgz in build: build/Classicus 1.1.dmg
+installer/make_powerpc.sh       # on a PowerPC Mac with 10.5, Xcode 3 and the 10.4u SDK: build/PowerPC.tgz
+installer/make_release.sh       # on an Intel Mac with 10.6, Xcode 3 and its 10.4u and 10.5 SDKs, with PowerPC.tgz in build: build/Classicus 1.1.1.dmg
 ```
 
-`src/intel/build.sh` builds just the application for Intel Macs. `src/intel/tests` has test programs for its processor: `vtest` compares it with results
+`src/intel/build.sh` builds just the application, without the parts for PowerPC Macs. `src/intel/tests` has test programs for its processor: `vtest` compares it with results
 recorded on a real PowerPC system, `btest` compares the translator with the interpreter on random programs, `vectest` compares AltiVec with results from a
 real G4, and `nettest` tries the network.
-
-`installer/make_installer.sh --with-apple "Classicus Tiger Export.cpgz"` makes a disk image for PowerPC Macs with Tiger's part inside, for installing on several of
-your own Macs. It contains Apple's software, so don't pass it on.
 
 ## Use
 
@@ -214,12 +216,11 @@ your own Macs. It contains Apple's software, so don't pass it on.
 
 ## Intel Macs
 
-Classic itself (TruBlueEnvironment) is a PowerPC program, and Rosetta runs it, but Rosetta can't run Mac OS 9 inside it. So Mac OS 9 has a
-processor of its own here:
+Classic itself (TruBlueEnvironment) is a PowerPC program, and Rosetta runs it, but Rosetta can't run Mac OS 9 inside it. So Mac OS 9 uses an emulated processor:
 
 | Piece | What it does |
 |---|---|
-| `engine` | A 64-bit Intel program that is the PowerPC G4 for Mac OS 9. It translates PowerPC code to x86-64 as it goes (`jit.c`, AltiVec in `vec.c`), with an exact interpreter for the rest (`interp.c`). It shares the memory of TruBlueEnvironment and does what the PowerPC kernel does for Classic: system calls, traps, exceptions, interrupts, preemptive tasks. |
+| `engine` | A 64-bit Intel program that is an emulated PowerPC G4 for Mac OS 9. It translates PowerPC code to x86-64 as it goes (`jit.c`, AltiVec in `vec.c`), with an exact interpreter for the rest (`interp.c`). It shares the memory of TruBlueEnvironment and does what the PowerPC kernel does for Classic: system calls, traps, exceptions, interrupts, preemptive tasks. |
 | Network (`net.c`) | Part of the engine. Tiger's kernel extension for Classic's network is PowerPC only, so this turns Mac OS 9's network traffic into ordinary connections of Mac OS X. |
 | `rhost.dylib` | Loaded into TruBlueEnvironment. Hands Mac OS 9 to the engine and makes the calls to Mac OS X that Mac OS 9 asks for; stands in for the PowerPC hardware and kernel functions that aren't there. |
 | Desktop database (`desktop.c`) | Part of `rhost.dylib`. 10.6 no longer has the service that knows the icons, comments and applications of a Mac OS 9 disk, so Classicus keeps that itself. |
@@ -245,7 +246,6 @@ processor of its own here:
 
 ## Known issues
 
-- Internet Explorer 5 loads plain HTTP pages only: modern HTTPS needs newer encryption than it has.
 - Applications that are already open when Classicus is installed need to be reopened before they can open Mac OS 9 items.
 - Printers that don't understand PostScript (most inkjets) print one copy, whatever number of copies was entered in the Mac OS 9
   Print dialog: LaserWriter 8 leaves copying to the printer.

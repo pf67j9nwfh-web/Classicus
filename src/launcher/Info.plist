@@ -13,7 +13,7 @@
 	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
 	<key>CFBundleVersion</key><string>@VERSION@</string>
 	<key>NSHumanReadableCopyright</key><string>Classicus: the Classic environment for Mac OS X</string>
-	<key>LSMinimumSystemVersion</key><string>10.5</string>
+	<key>LSMinimumSystemVersion</key><string>10.4</string>
 	<key>LSUIElement</key><true/>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
 	<key>CFBundleDocumentTypes</key>

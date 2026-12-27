@@ -1,36 +1,39 @@
 Classicus @VERSION@
 =============
 
-Runs Mac OS 9 applications next to your Mac OS X applications, where Mac OS X itself can't:
+Runs Mac OS 9 applications under Mac OS X using Classic Environment on Mac OS X Tiger through Mac OS X Snow Leopard for Intel and
+PowerPC.
 
-- PowerPC Macs with Mac OS X 10.5 Leopard. With 10.4 Tiger, which has Classic, it adds what Classic doesn't have (see below)
+- PowerPC Macs with Mac OS X 10.5 Leopard. With 10.4 Tiger, which has Classic, it adds additional functionality (see below)
 - Intel Macs with Mac OS X 10.4 Tiger, 10.5 Leopard or 10.6 Snow Leopard, with a 64-bit processor
-  (Core 2 Duo, Xeon or later; not the Core Duo and Core Solo of the first Intel Macs)
+  (Core 2 Duo, Xeon or later; the Core Solo and Core Duo are not supported)
 
 Classicus contains no Apple software. You need
-- Mac OS X 10.4 Tiger for PowerPC Macs: its install DVD, a disc image of it, or a PowerPC Mac that runs Tiger
-  (see Tiger Export Kit in Extras). Discs that came with Intel Macs don't have Classic.
-- Mac OS 9.1 or later, in any language: an installer package, or a System Folder. If it isn't in English, use a Tiger install disc (in any
-  language), not a disk with Tiger: the disc has Classic's files for all 15 languages that Tiger knows. Others start with the English files.
-- on Snow Leopard also Rosetta, an optional install of its disc. Tiger and Leopard have it.
+- Mac OS X 10.4 Tiger for PowerPC Macs: its installation DVD or CDs (or disc images of them), another partition or disk with
+  Mac OS X Tiger installed on it, or another PowerPC Mac that already runs Mac OS X Tiger to export its files from (see Tiger Export Kit
+  in Extras). Intel versions of Mac OS X Tiger will not contain these files.
+- Mac OS 9.1 or later, in any language: an installer package, or a System Folder. If it isn't in English, use the Mac OS X
+  Tiger installation DVD, or both Disc 1 and Disc 2 of the CDs (in any language). Disc 2 contains the Classic files for non-English
+  languages. A disk with Mac OS X Tiger installed on it only has the languages that were already installed there.
+- on Snow Leopard also Rosetta. If it isn't installed yet, Setup has Mac OS X ask for it. Install Rosetta in Extras does the same.
+  Tiger and Leopard have it.
 
-Install on an Intel Mac
-1. Drag Classicus to the Applications folder and open it.
-2. Setup asks for Tiger and for Mac OS 9. It needs no administrator: everything goes to the Library folder in your home folder.
-   Mac OS 9 gets a disk image of its own there, or goes directly on the startup disk, as you like.
+Install
+1. Open Classicus right here, or drag it to the Applications folder and open it there. Both do the same: opened here, Setup puts Classicus
+   into the Applications folder itself.
+2. Setup asks for Tiger and for Mac OS 9.
+   - Intel Macs: it needs no administrator, everything goes to the Library folder in your home folder. Mac OS 9 gets a disk image of its
+     own there, or goes directly on the startup disk, as you like.
+   - PowerPC Macs with Leopard: it asks for an administrator's password, as Classic is a part of the system.
 
-Install on a PowerPC Mac
-1. Open Classicus right here. It opens an installer, which asks for an administrator's password.
-2. Setup opens and asks for Tiger and for Mac OS 9.
-
-Update from Classicus 1.0 (PowerPC Macs with Leopard)
-Stop Classic, then open Classicus right here: its installer replaces 1.0. Mac OS 9, your settings and the files from Tiger stay.
-If your Mac OS 9 isn't in English and 1.0 couldn't start it, open Setup afterwards and choose a Tiger install disc once more: 1.0 took
+Update from Classicus 1.0 or 1.1
+Open Classicus right here and click Install. It replaces the older one. Mac OS 9, your settings and the files from Tiger stay.
+If your Mac OS 9 isn't in English and 1.0 couldn't start it, open Setup afterwards and choose a Tiger DVD, or Disc 2 of the CDs: 1.0 took
 only the languages of your Mac OS X.
 
 PowerPC Macs with Tiger
-Classic and Mac OS 9 have to be there already. The installer changes two files of Classic and keeps the originals. In System Preferences >
-Classic > Advanced there is then "Use the Mac OS 9 Finder", "Colors in Mac OS 9" and "Printer that makes PDF files" (Classicus Paper, which
+Classic and Mac OS 9 have to be there already. Classicus only asks whether to add itself to Classic, and for an administrator's password.
+It changes two files of Classic and keeps the originals. In System Preferences > Classic > Advanced there is then "Use the Mac OS 9 Finder", "Colors in Mac OS 9" and "Printer that makes PDF files" (Classicus Paper, which
 asks for an administrator's password). Everything else stays Apple's.
 
 The first start asks to update files in the Mac OS 9 System Folder: click Update.
@@ -59,3 +62,5 @@ Remove
 If something goes wrong
 If Classic doesn't react any more, open Classicus and press Stop, and then Stop again to force it.
 The log is Library/Logs/Classicus.log in your home folder on an Intel Mac, and /tmp/classicus_tbe.log on a PowerPC Mac.
+On a PowerPC Mac, /var/log/classicus_install.log is the log of the installation, and in Terminal
+"sh /Library/Classicus/bin/classicus-setup status" shows what is installed.

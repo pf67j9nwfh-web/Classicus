@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build Classicus.app, on Mac OS X 10.6 with Xcode 3 and its 10.4u and 10.5 SDKs:   src/intel/build.sh  ->  build/intel/Classicus.app
-# Its PowerPC half only opens the package that installer/make_installer.sh makes on a PowerPC Mac. installer/make_release.sh puts both together.
+# It is for both kinds of Macs, but on PowerPC Macs it needs the parts that installer/make_powerpc.sh makes. installer/make_release.sh puts both together.
 set -e
 cd "`dirname "$0"`/../.."; C=`pwd`; I=$C/src/intel; V=`cat installer/VERSION`; A="$C/build/intel/Classicus.app"; R="$A/Contents/Resources"
 S4="-mmacosx-version-min=10.4 -isysroot /Developer/SDKs/MacOSX10.4u.sdk"; S5="-mmacosx-version-min=10.5 -isysroot /Developer/SDKs/MacOSX10.5.sdk"
@@ -27,13 +27,15 @@ gcc-4.0 -arch i386 $S4 -std=gnu99 -O2 -w -bundle -o "$X/MacOS/2" $I/pane/Pane.m 
 lipo -create -output "$X/MacOS/Classic" "$X/MacOS/1" "$X/MacOS/2"; rm "$X/MacOS/1" "$X/MacOS/2"
 echo "== application"
 gcc-4.0 -w -arch i386 -O2 -std=gnu99 -DCLASSICUS_INTEL $S4 -o build/intel/i386 src/launcher/Classicus.m src/launcher/Setup.m src/compat104.m -framework Cocoa -framework Carbon -framework Security
-gcc-4.0 -w -arch ppc -O2 -std=gnu99 $S4 -o build/intel/ppc src/launcher/PowerPC.m -framework Cocoa -framework Carbon 2>&1 | quiet
+gcc-4.0 -w -arch ppc -O2 -std=gnu99 $S4 -o build/intel/ppc src/launcher/Classicus.m src/launcher/Setup.m src/launcher/PowerPC.m src/compat104.m -framework Cocoa -framework Carbon -framework Security 2>&1 | quiet
 lipo -create -output "$A/Contents/MacOS/Classicus" build/intel/i386 build/intel/ppc; rm build/intel/i386 build/intel/ppc
+X="$R/Install Rosetta.app/Contents"; mkdir -p "$X/MacOS" "$X/Resources"; sed "s,@VERSION@,$V,g" src/rosetta/Info.plist > "$X/Info.plist"; printf 'APPL????' > "$X/PkgInfo"; cp src/launcher/Classicus.icns "$X/Resources/"
+$PPC -O2 -std=gnu99 -o "$X/MacOS/Install Rosetta" src/rosetta/InstallRosetta.m -framework Cocoa -framework Carbon 2>&1 | quiet
 gcc-4.0 -arch i386 $S4 -O2 -o "$R/gzfeed" installer/gzfeed.c -lz
 cp installer/classicus-tiger installer/classicus-os9 installer/machopatch.py $I/tbepatch.py $I/classicus-intel $I/classicus-paper "src/paper/Classicus Paper.ppd" src/launcher/Classicus.icns "$R/"
 { cat installer/shim.conf | sed '/CLASSICUS_LOG=/d'; echo CLASSICUS_NO_ALTIVEC=1; } > "$R/shim.conf"
 cp -R "installer/Tiger Export Kit" "$R/"; chmod 755 "$R/gzfeed" "$R/engine" "$R/classicus-paper" "$R/Tiger Export Kit/"*.command
-sed "s,@VERSION@,$V,g; s,<string>10.5</string>,<string>10.4</string>," src/launcher/Info.plist > "$A/Contents/Info.plist"
+sed "s,@VERSION@,$V,g" src/launcher/Info.plist > "$A/Contents/Info.plist"
 printf 'APPLClsc' > "$A/Contents/PkgInfo"
 strip -x "$R/libclassicus_ui.dylib" "$R/rhost.dylib" "$R/libclassicus_tbeshim.dylib"; find "$A" -name .DS_Store -exec rm {} \;
 echo "built $A"

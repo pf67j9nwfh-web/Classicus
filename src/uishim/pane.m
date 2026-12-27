@@ -63,7 +63,7 @@ static NSTextField *Text(NSString *s, NSFont *f)
     for (i = 0; i < 6; i++) { [colors addItemWithTitle:[NSString stringWithUTF8String:c[i].name]]; [[colors lastItem] setTag:c[i].bits]; }
     if (y < 4) y = 4;
     f = [label frame]; f.origin = NSMakePoint(NSMinX(r) + 4, y + 4); [label setFrame:f]; [colors setFrame:NSMakeRect(NSMaxX(f) + 4, y, 150, 22)];
-    [colors setToolTip:@"Some old programs want 256 colors or fewer. Mac OS X keeps its own colors."];
+    [colors setToolTip:@"Some old programs want 256 colors or fewer. Mac OS X's color setting will not be modified."];
     [colors setTarget:self]; [colors setAction:@selector(color:)]; [view addSubview:label]; [view addSubview:colors];
     [paper release]; paper = [[NSButton alloc] initWithFrame:NSZeroRect]; [paper setButtonType:NSSwitchButton]; [paper setTitle:@"Printer that makes PDF files"]; [paper setFont:[ref font]];
     [[paper cell] setControlSize:[[ref cell] controlSize]]; [paper setToolTip:@"Classicus Paper: what you print on it becomes a PDF file in the folder Classicus Paper in Users/Shared."];

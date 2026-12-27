@@ -1,6 +1,6 @@
 # Classicus compatibility
 
-Classicus 1.1, with Mac OS 9.2.2.
+Classicus 1.1.1, with Mac OS 9.2.2.
 
 | Mac | Mac OS X | |
 |---|---|---|
@@ -27,11 +27,11 @@ Classicus 1.1, with Mac OS 9.2.2.
 | Control panels | Work | All 19 open. Startup Disk only says it can't be used with Mac OS X. |
 | Netscape Communicator, Outlook Express 5 | Start | Not taken past their first-run setup. |
 | Drag and drop (Classic ↔ Mac OS X) | Works | Graphs from Graphing Calculator to the Finder (picture clippings), text between SimpleText and TextEdit both ways. |
-| Clipboard (Classic ↔ Mac OS X) | Works | Text both ways. |
+| Clipboard (Classic ↔ Mac OS X) | Works | Text both ways. Pictures to Mac OS X as PICT, PNG and TIFF: a graph from Graphing Calculator, in its own colours. |
 | Classic networking | Works | DNS queries from Classic and their replies (SharedIP.kext from Tiger). |
 | Printing | Works | SimpleText and Graphing Calculator through LaserWriter 8 to the simulated printer Classicus Paper: several pages, page range, landscape, copies, colour graphics, outline fonts. Not tried on a paper printer. Copies are lost on printers without PostScript. |
 | Carbon-only Mac OS X applications | Work | A Carbon test application opened SimpleText in Classic. |
-| Installer and uninstaller | Work | Clean install, install over an older version, uninstall (system files identical to the originals afterwards). |
+| Installing and uninstalling | Work | Setup from the disk image and from the Applications folder; first installation, over an older version (also one that came as a package), uninstall (system files identical to the originals afterwards). |
 | Sound | Works | Sound output. Sound input needs a default input device in Mac OS X. |
 | AppleScript to Mac OS 9 applications | Same as 10.4 | Events to a running Mac OS 9 application are relayed by its Dock proxy; SimpleText's answers match 10.4's exactly (it supports little scripting). `osascript` scripts also start a Mac OS 9 application that isn't running. |
 | Classic pane, Memory/Versions tab | Works | Real data from Mac OS 9 (application memory, Mac OS / Classic Support / Classic Enabler / Classic versions). |
@@ -54,7 +54,7 @@ Classicus 1.1, with Mac OS 9.2.2.
 | Disks mounted while Classic runs | Works | Appear in Mac OS 9 and leave it when ejected. |
 | 3D acceleration | Works | OpenGL (AGL) and QuickDraw 3D RAVE on the graphics card, in a window and full screen at 640 × 480, with small test programs: about 2100 frames per second on a Radeon 9700, as on 10.4. The game Nanosaur plays full screen. |
 | Several displays | Works | Two displays: windows on either and across both, menus, moving the second display while Classic runs, a full-screen game in thousands of colours on one, 256 colours on the second only. |
-| Classicus Setup | Works | Tiger from .iso, .cdr, a compressed .dmg, a mounted disc and a Tiger Export; Mac OS 9 from the .pkg and the .zip; wrong and damaged discs get a clear message. |
+| Classicus Setup | Works | Tiger from the DVD (.iso, .cdr, a compressed .dmg, a mounted disc), from .iso images of the four CDs, from a disk with the Classic of a Mac with 10.4.11, and from a Tiger Export; Mac OS 9 from the .pkg and the .zip; wrong and damaged discs get a clear message. |
 | Mac OS 9 on another disk | Works | On a second partition of the hard disk, also when started at login, and on a disk image (HFS+): chosen in the Classic pane, and found by itself when it is the only one. Applications, control panels and printing from there. An ejected disk image is mounted again; if the disk is really gone, 10.4's own dialog offers the Classic pane. |
 | Appearance control panel | Works | Themes change colours and fonts at once in all windows and stay after a restart of Classic; all six tabs, collapsing windows. The desktop picture isn't seen, as Mac OS X's desktop is in front. |
 
@@ -64,7 +64,7 @@ Apple's Classic does the work here, so this list has only what Classicus adds or
 
 | What | Result | Notes |
 |---|---|---|
-| Installer and uninstaller | Work | They ask you to stop Classic first. Afterwards the system files are identical to the originals. |
+| Installing and uninstalling | Work | From the disk image and from the Applications folder. They ask you to stop Classic first. After uninstalling, the system files are identical to the originals. |
 | Mac OS 9 Finder | Works | Starts with Classic, opens a window when chosen in the application menu; menus, folder windows, Restart, Shut Down (only Classic ends). |
 | Colors in Mac OS 9 | Works | Millions to black and white from the Classic pane, also many changes in quick succession. |
 | Programs that switch by themselves | Work | Glypha III (256 colours) and Glypha II (16 colours): Mac OS X keeps its millions of colours. Without Classicus the whole screen drops to 256 colours and stays there. |
@@ -79,10 +79,12 @@ Everything here was tried on the MacBook Pro with 10.6.8, on two displays. The l
 
 | Software | Result | Notes |
 |---|---|---|
-| Classicus Setup | Works | Tiger from a mounted disc or its .iso, Mac OS 9 from the .pkg, the printer Classicus Paper; removing everything again. |
+| Classicus Setup | Works | Tiger from a mounted disc or its .iso, Mac OS 9 from the .pkg, the printer Classicus Paper; removing everything again. From the disk image, Setup puts Classicus into the Applications folder and replaces an older one. |
+| Installing Rosetta from Setup | Not tested with Rosetta missing | Setup notices when Rosetta is missing and opens a PowerPC application, so that Mac OS X offers to install it. That was tried with a Mac that has Rosetta, pretending it didn't. Whether Apple still delivers Rosetta this way isn't known. |
 | Mac OS 9 boot | Works | 25-35 s, with the 10.4 startup window; its question about updating the System Folder, the warning before starting, and Extensions Manager in the window. |
 | Start at login | Works | On 10.4.11 with real restarts: the disk image with Mac OS 9 opens by itself, then Classic starts. With only the Classic menu on, the image opens and Classic doesn't start. On 10.6.8 tested by starting Classicus's login agent again. |
 | SimpleText | Works | Typing, menus, clipboard both ways, printing. |
+| Pictures on the clipboard | Work | A graph from Graphing Calculator arrives as PICT, PNG and TIFF with the right colours, in Intel and in PowerPC programs, on all three systems. |
 | Graphing Calculator | Works | The demo with its plots. |
 | QuickTime Player 5 | Works | Sample Movie; an AIFF file comes out sample for sample. |
 | My Disney Kitchen | Works | Full screen, intro movie, typing the name, clicking around the kitchen, sound. As a G3 and as a G4. |
@@ -124,8 +126,10 @@ On the PowerBook G4 with 10.5.8, the MacBook Pro with 10.6.8 and the virtual Int
 | Open every application in Mac OS 9's Applications folder and elsewhere on its disk, one after another | All open: 49 to 52 each. A few say what they need, such as speech recognition, or have nothing to do. |
 | Start and stop Classic, at once, in between, several times in a row, with documents to open, with force | 16 to 24 variations each, no failure |
 | Clipboard both ways, documents, disk images, hide and show, number of colours, the Mac OS 9 Finder, 3D | Work |
+| Tiger on CDs | On the PowerBook G4 with 10.5.8, with images of the four CDs: Disc 1 alone (English), Disc 1 and Disc 2 together, and Disc 2 added later for a Japanese Mac OS 9. The files are the same as from the DVD. |
 | Languages | Classic starts with Mac OS 9's language set to each of the 49 numbers for languages and regions on the PowerBook, and to four on the virtual Mac with Tiger. That was an English Mac OS 9 that was told to be another. |
-| An original Japanese Mac OS 9.2.2, everything Apple's CD installs | On the PowerBook G4 with 10.5.8: works. Installing it from its CD with Classic, Classic's own Japanese files, the Finder, Kotoeri, SimpleText, Graphing Calculator, documents, Japanese text through the clipboard both ways, printing. On the one with 10.4.11 and the virtual Mac with 10.5.8: starting, typing and printing work. The installer stopped at a help disk image that Classic can't open; Mac OS 9 was complete by then. |
+| An original Japanese Mac OS 9.2.2, everything Apple's CD installs | On the PowerBook G4 with 10.5.8: works. Installing it from its CD with Classic, Classic's own Japanese files, the Finder, Kotoeri, SimpleText, Graphing Calculator, documents, Japanese text through the clipboard both ways, printing. On the one with 10.4.11 and the virtual Mac with 10.5.8: starting, typing and printing work. The installer stopped at a help disk image that Classic can't open; Mac OS 9 was complete by then. In a later attempt on the PowerBook with 10.5.8, the installer from the CD stopped because it couldn't find its own files. |
+| Mac OS 9 in two languages on one Mac | On the PowerBook G4 with 10.5.8: an English Mac OS 9, and a copy of it that was told to be Japanese on another disk. Classic gives each its own files, and starts with the one that is chosen in System Preferences > Classic, back and forth. |
 
 ## Extensions and control panels
 

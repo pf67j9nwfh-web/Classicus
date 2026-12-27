@@ -1,11 +1,18 @@
 #!/bin/sh
 # classicus-tiger check <source>          says what a source is (one line)
-# classicus-tiger get <source> <archive>  collects Apple's Classic files from it into <archive> (.cpgz)
+# classicus-tiger get <source|-> <archive> [<languages|-> [<base>]]     collects Apple's Classic files into <archive> (.cpgz)
 #
-# A source is: a Mac OS X 10.4 install disc (mounted: a DVD or a disc image), a disk with Mac OS X 10.4 installed ("/" for
-# this Mac), or an archive made by the Tiger Export Kit. Classic is the same in every PowerPC 10.4 (10.4.0 to 10.4.11);
+# A source is: a Mac OS X 10.4 install disc (mounted: a DVD, Disc 1 of the CDs, or a disc image), a disk or partition with Mac OS X 10.4 installed
+# ("/" for this Mac), or an archive made by the Tiger Export Kit. Classic is the same in every PowerPC 10.4 (10.4.0 to 10.4.11);
 # discs that came with Intel Macs don't have it.
-# "get" prints PROGRESS n, SAY text and ERROR text lines for Classicus Setup.
+# <languages> is the disc of the CD set that has Classic's other languages: Disc 1 has only stubs of their packages.
+# <base> is the Classic that is installed already: an archive made by "get", or a folder with "Classic Startup.app" ("/" for this Mac's own). Its
+# languages are kept, and with "-" as the source the languages are added to it.
+# "get" prints PROGRESS n, SAY text and ERROR text lines for Classicus Setup. "check" answers
+#   disc <version>    an install disc with Classic (a DVD: in all languages)      disc1 <version>   the same, but the languages are on another disc
+#   langs             the disc of the CD set with Classic's other languages       cdset             another disc of the CD set, with nothing for Classic
+#   disk <version>    a disk with a system that has Classic                       nodisk <version>  one without it
+#   export            an archive of the Tiger Export Kit                          intel, wrongdisc <version>, unknown
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 TBE_MD5=65ddf692585f939b174c7df0f1251e86
 B=`dirname "$0"`
@@ -14,6 +21,14 @@ fail() { echo "ERROR $*"; [ -n "$W" ] && rm -rf "$W"; exit 1; }
 tbe_of() { t="$1/System/Library/CoreServices/Classic Startup.app/Contents/Resources/TruBlueEnvironment"; [ -e "$t.orig" ] && t="$t.orig"; echo "$t"; }
 good_tbe() { [ -e "$1" ] && [ "`md5 -q "$1"`" = $TBE_MD5 ]; }
 version_of() { defaults read "$1/System/Library/CoreServices/SystemVersion" ProductVersion 2>/dev/null; }
+
+# The packages of a 10.4 disc with Classic in other languages than English, which is in Essentials. All of them: Classic doesn't start if it lacks
+# the files for the language of Mac OS 9, and that needn't be a language of this Mac.
+LANGUAGES="French German Spanish Italian Dutch Japanese Korean Swedish Norwegian Danish Finnish BrazilianPortuguese SimplifiedChinese TraditionalChinese"
+language_packages() {     # disc: those of its packages, in Packages on a CD, that have files for Classic
+  for l in $LANGUAGES; do p="$1/Packages/$l.pkg/Contents"
+    [ -f "$p/Archive.pax.gz" ] && lsbom -s "$p/Archive.bom" 2>/dev/null | grep -q "/Classic Startup.app/" && echo $l; done
+}
 
 check() {
   S=${1%/}
@@ -24,50 +39,81 @@ check() {
   v=`version_of "$S"`
   if [ -d "$S/$P/Essentials.pkg" ]; then
     case "$v" in 10.4|10.4.*) ;; *) echo "wrongdisc $v"; return ;; esac
-    if lsbom -s "$S/$P/Essentials.pkg/Contents/Archive.bom" 2>/dev/null | grep -q "/TruBlueEnvironment$"; then echo "disc $v"; else echo "intel $v"; fi
+    if lsbom -s "$S/$P/Essentials.pkg/Contents/Archive.bom" 2>/dev/null | grep -q "/TruBlueEnvironment$"; then
+      for l in $LANGUAGES; do [ -d "$S/$P/$l.pkg" ] && [ ! -f "$S/$P/$l.pkg/Contents/Archive.pax.gz" ] && { echo "disc1 $v"; return; }; done; echo "disc $v"
+    else echo "intel $v"; fi
     return
   fi
+  if [ -n "`language_packages "$S"`" ]; then echo langs; return; fi
+  for i in "$S/Packages/"*.pkg/Contents/Archive.pax.gz; do [ -f "$i" ] && [ ! -d "$S/System" ] && { echo cdset; return; }; break; done
   if good_tbe "`tbe_of "$S"`"; then echo "disk $v"; return; fi
   [ -n "$v" ] && echo "nodisk $v" || echo unknown
 }
 
-# The packages of a 10.4 disc with Classic in other languages than English, which is in Essentials. All of them: Classic doesn't start if it lacks
-# the files for the language of Mac OS 9, and that needn't be a language of this Mac.
-LANGUAGES="French German Spanish Italian Dutch Japanese Korean Swedish Norwegian Danish Finnish BrazilianPortuguese SimplifiedChinese TraditionalChinese"
 unpack() {   # from to package
   "$B/gzfeed" $1 $2 "$3/Contents/Archive.pax.gz" | (cd "$W/x" && pax -r -p p './System/Library/CoreServices/Classic Startup.app*' './System/Library/Extensions/SharedIP.kext*' \
     './System/Library/PreferencePanes/Classic.prefPane*' './System/Library/CoreServices/Menu Extras/Classic.menu*' >/dev/null 2>&1)
 }
 
+unpack_languages() {     # folder with the packages, from, to
+  echo "SAY Unpacking Classic's files for other languages"; n=0; i=0
+  for l in $LANGUAGES; do [ -f "$1/$l.pkg/Contents/Archive.pax.gz" ] && n=$((n + 1)); done
+  for l in $LANGUAGES; do [ -f "$1/$l.pkg/Contents/Archive.pax.gz" ] || continue
+    unpack $(($2 + ($3 - $2) * i / n)) $(($2 + ($3 - $2) * (i + 1) / n)) "$1/$l.pkg" 2>&1 1>/dev/null; i=$((i + 1)); done
+}
+collect() {     # root of a system, folder: Apple's four items
+  for i in "CoreServices/Classic Startup.app" Extensions/SharedIP.kext PreferencePanes/Classic.prefPane "CoreServices/Menu Extras/Classic.menu"; do
+    b=`basename "$i"`; if [ -d "$1/System/Library/$i" ]; then ditto --rsrc "$1/System/Library/$i" "$2/$b" || fail "Couldn't copy $b."
+    elif [ "$3" = all ]; then fail "$b is missing there."; fi
+  done
+}
+originals() {     # folder: where Classicus had patched them, Apple's own again
+  r="$1/Classic Startup.app/Contents"; [ -e "$r/Resources/TruBlueEnvironment.orig" ] && mv -f "$r/Resources/TruBlueEnvironment.orig" "$r/Resources/TruBlueEnvironment"
+  [ -e "$r/MacOS/Classic Startup.orig" ] && mv -f "$r/MacOS/Classic Startup.orig" "$r/MacOS/Classic Startup"; rm -f "$r/MacOS/Classic Startup.tiger" "$r/Resources/TBETrace"
+  r="$1/Classic.prefPane/Contents/MacOS"; [ -e "$r/Classic.classicus-orig" ] && mv -f "$r/Classic.classicus-orig" "$r/Classic"; return 0
+}
 get() {
-  S=${1%/}; O=$2; k=`check "$1"`
+  S=${1%/}; O=$2; G=${3:--}; N=${4:--}; [ "$1" = - ] && k=add || k=`check "$1"`
+  if [ "$G" != - ]; then G=${G%/}; [ -n "`language_packages "$G"`" ] || fail "The disc with the other languages isn't there any more."; fi
   W=`mktemp -d /tmp/classicustiger.XXXXXX` || fail "There is no room for temporary files."
-  mkdir "$W/x" "$W/a"
+  mkdir "$W/x" "$W/a" "$W/b"; e=90; [ "$G" != - ] && e=55
+  if [ "$N" != - ]; then
+    if [ -f "$N" ]; then ditto -x -z --rsrc "$N" "$W/b" 2>/dev/null
+    elif [ -d "${N%/}/System/Library" ]; then collect "${N%/}" "$W/b"
+    elif [ -d "$N/Classic Startup.app" ]; then ditto --rsrc "$N/Classic Startup.app" "$W/b/Classic Startup.app"; fi
+    originals "$W/b"
+  fi
   case "$k" in
-  export) cp "$1" "$O" || fail "Couldn't copy the export."; rm -rf "$W"; echo "PROGRESS 100"; return ;;
+  add) e=5; [ -d "$W/b/Classic Startup.app" ] || fail "Classic isn't installed yet. It is on Disc 1 of the Mac OS X Tiger installation CDs or DVD."
+    for i in "$W/b/"*; do mv "$i" "$W/a/"; done ;;
+  export) echo "SAY Unpacking the Tiger Export"; ditto -x -z --rsrc "$1" "$W/a" || fail "The export can't be read."; e=20 ;;
   disc*)
     echo "SAY Unpacking Classic from the Tiger disc"
-    unpack 0 55 "$S/$P/Essentials.pkg" 2>&1 1>/dev/null
-    echo "SAY Unpacking Classic's files for other languages"; i=0
-    for l in $LANGUAGES; do f=$((55 + i * 5 / 2)); i=$((i + 1)); [ -f "$S/$P/$l.pkg/Contents/Archive.pax.gz" ] && unpack $f $((55 + i * 5 / 2)) "$S/$P/$l.pkg" 2>&1 1>/dev/null; done
-    R="$W/x" ;;
-  disk*) echo "SAY Copying Classic from the disk with Tiger"; R=$S ;;
+    [ "${k%% *}" = disc ] && e=55
+    unpack 0 $e "$S/$P/Essentials.pkg" 2>&1 1>/dev/null
+    [ "${k%% *}" = disc ] && { unpack_languages "$S/$P" 55 90; e=90; }
+    collect "$W/x" "$W/a" all ;;
+  disk*) echo "SAY Copying Classic from the disk with Tiger"; collect "$S" "$W/a" all; e=20 ;;
+  langs) fail "The disc only has Classic's additional language support on it. Classic itself is on Disc 1." ;;
   intel*) fail "This Tiger disc came with an Intel Mac. It doesn't have Classic." ;;
   *) fail "Classic isn't in the place you chose." ;;
   esac
-  for i in "CoreServices/Classic Startup.app" Extensions/SharedIP.kext PreferencePanes/Classic.prefPane "CoreServices/Menu Extras/Classic.menu"; do
-    b=`basename "$i"`; [ -d "$R/System/Library/$i" ] || fail "$b is missing there."
-    ditto --rsrc "$R/System/Library/$i" "$W/a/$b" || fail "Couldn't copy $b."
-  done
-  r="$W/a/Classic Startup.app/Contents/Resources"
-  [ -e "$r/TruBlueEnvironment.orig" ] && mv -f "$r/TruBlueEnvironment.orig" "$r/TruBlueEnvironment"; rm -f "$r/TBETrace"
-  good_tbe "$r/TruBlueEnvironment" || fail "This is a different version of Classic than the one in Mac OS X 10.4 for PowerPC."
+  originals "$W/a"
+  if [ "$G" != - ]; then
+    rm -rf "$W/x"; mkdir "$W/x"; unpack_languages "$G/Packages" $e 90
+    for i in "$W/a/"*; do b=`basename "$i"`; for j in "CoreServices/$b" "Extensions/$b" "PreferencePanes/$b" "CoreServices/Menu Extras/$b"; do
+      [ -d "$W/x/System/Library/$j" ] && { ditto --rsrc "$W/x/System/Library/$j" "$i" || fail "Couldn't copy $b."; }; done; done
+  fi
+  # the languages that are installed already stay
+  for i in "$W/b/"*/Contents/Resources/*.lproj; do t="$W/a/${i#$W/b/}"
+    [ -d "$i" ] && [ ! -e "$t" ] && [ -d "`dirname "$t"`" ] && ditto --rsrc "$i" "$t"; done
+  good_tbe "$W/a/Classic Startup.app/Contents/Resources/TruBlueEnvironment" || fail "This is a different version of Classic than the one in Mac OS X 10.4 for PowerPC."
   echo "PROGRESS 92"
   ditto -c -z --rsrc "$W/a" "$O" || fail "Couldn't write the Classic files."
   rm -rf "$W"; echo "PROGRESS 100"
 }
 case "$1" in
   check) check "$2" ;;
-  get) get "$2" "$3" ;;
-  *) echo "usage: classicus-tiger check <source> | get <source> <archive>" >&2; exit 2 ;;
+  get) get "$2" "$3" "$4" "$5" ;;
+  *) echo "usage: classicus-tiger check <source> | get <source|-> <archive> [<languages|-> [<base>]]" >&2; exit 2 ;;
 esac

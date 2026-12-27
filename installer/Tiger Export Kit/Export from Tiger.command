@@ -20,6 +20,7 @@ for i in "$S/CoreServices/Classic Startup.app" "$S/Extensions/SharedIP.kext" "$S
   ditto --rsrc "$i" "$T/$b" || { rm -rf "$T"; end "Sorry, $b couldn't be copied."; }
 done
 r="$T/Classic Startup.app/Contents/Resources"; [ -e "$r/TruBlueEnvironment.orig" ] && mv -f "$r/TruBlueEnvironment.orig" "$r/TruBlueEnvironment"; rm -f "$r/TBETrace"
+p="$T/Classic.prefPane/Contents/MacOS/Classic"; [ -e "$p.classicus-orig" ] && mv -f "$p.classicus-orig" "$p"     # if Classicus is on this Mac
 ditto -c -z --rsrc "$T" "$O" || { rm -rf "$T"; end "Sorry, the export couldn't be written to the Desktop."; }
 rm -rf "$T"
 end "Done. Copy \"Classicus Tiger Export.cpgz\" from the Desktop to the Mac with Leopard and choose it in Classicus Setup."

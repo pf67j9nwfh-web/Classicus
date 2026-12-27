@@ -1,8 +1,0 @@
-#!/bin/sh
-# 112 + n: stop, with message 16 + n of InstallationCheck.strings; 48 + n: warn
-PATH=/usr/bin:/bin:/usr/sbin:/sbin
-R=`dirname "$0"`
-[ "`uname -p`" = powerpc ] || exit 112
-case "`sw_vers -productVersion`" in 10.[45]|10.[45].*) ;; *) exit 113 ;; esac
-ps axww -o command | grep -q '[R]esources/TruBlueEnvironment' && exit 114
-exit 0

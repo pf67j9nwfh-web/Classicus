@@ -150,7 +150,7 @@ static void FinderToFront(void)     /* without the new window that opening it ag
 /* how many colours Mac OS 9 has, for programs that want fewer than millions */
 - (NSMenu *)colorsMenu
 {
-    static const struct { NSString *t; int bits; } c[] = { {@"Millions of Colors", 32}, {@"Thousands of Colors", 16}, {@"256 Colors", 8}, {@"16 Colors", 4}, {@"4 Colors", 2}, {@"Black and White", 1} };
+    static const struct { NSString *t; int bits; } c[] = { {@"Millions of Colors", 32}, {@"Thousands of Colors", 16}, {@"256 Colors", 8}, {@"16 Colors", 4}, {@"4 Grays", 2}, {@"Black and White", 1} };
     NSMenu *m = [[[NSMenu alloc] initWithTitle:@"Colors"] autorelease]; int i; NSMenuItem *it; [m setAutoenablesItems:NO];
     for (i = 0; i < 6; i++) { it = [m addItemWithTitle:c[i].t action:@selector(setColors:) keyEquivalent:@""]; [it setTarget:self]; [it setTag:c[i].bits]; }
     return m;
@@ -191,6 +191,10 @@ static void FinderToFront(void)     /* without the new window that opening it ag
 {
     pid_t p = RunningTBE();
     BOOL ready = ClassicReady(), starting;
+    if (Away()) {      /* only Setup runs, which may have to stop the Classic that another Classicus started */
+        if (stopping && (!p || OpenApps() == 0 || [stopDeadline timeIntervalSinceNow] < 0)) { stopping = NO; [self killTBE]; }
+        return;
+    }
     if (!p) RestoreModes();
     if (startup && ![startup isRunning]) {
         [startup release]; startup = nil;
@@ -272,7 +276,7 @@ static void FinderToFront(void)     /* without the new window that opening it ag
 #ifdef CLASSICUS_INTEL
     MountMacOS9();
 #endif
-    if (!ClassicInstalled() || !MacOS9Installed()) { [pending removeAllObjects]; [self openSetup:nil]; return; }
+    if (!ClassicInstalled() || Outdated() || !MacOS9Installed()) { [pending removeAllObjects]; [self openSetup:nil]; return; }
 #ifdef CLASSICUS_INTEL
     MountMacOS9();
 #else
@@ -283,8 +287,8 @@ static void FinderToFront(void)     /* without the new window that opening it ag
         static CFAbsoluteTime told;                /* a second request to start may have been waiting behind the alert */
         if (l) { [pending removeAllObjects]; startHidden = NO; if ([[SetupController shared] isOpen] || CFAbsoluteTimeGetCurrent() - told < 5) return;
             [NSApp activateIgnoringOtherApps:YES];
-            if (NSRunAlertPanel([NSString stringWithFormat:@"Classic can't start with a %@ Mac OS 9 yet.", l], @"It needs its own %@ files too. Click Open Setup and choose a Mac OS X 10.4 Tiger install disc for PowerPC Macs, or an image of one. "
-                "The disc can be in any language: Setup takes what is needed. Your Mac OS 9 stays as it is.", @"Open Setup", @"Cancel", nil, l) == NSAlertDefaultReturn) [self openSetup:nil];
+            if (NSRunAlertPanel([NSString stringWithFormat:@"Classic can't start with a %@ Mac OS 9 yet.", l], @"It needs its own %@ files too. Click Open Setup and choose the installation DVD of Mac OS X 10.4 Tiger for PowerPC Macs, or Disc 2 of its CDs. "
+                "The discs can be in any language. Mac OS 9 will remain unmodified.", @"Open Setup", @"Cancel", nil, l) == NSAlertDefaultReturn) [self openSetup:nil];
             told = CFAbsoluteTimeGetCurrent(); return; } }
     [startup release]; startup = nil;
     /* no startup window when launched hidden (the pane's "Hide Classic while starting") */
@@ -347,7 +351,7 @@ static void FinderToFront(void)     /* without the new window that opening it ag
 {
     if (!RealFinder()) {      /* Mac OS 9 only lets it run with the setting on */
         [NSApp activateIgnoringOtherApps:YES];
-        if (NSRunAlertPanel(@"The Mac OS 9 Finder is turned off.", @"Do you want to turn it on and open a window? It then also runs each time Classic starts. You can turn it off again in System Preferences > Classic > Advanced.", @"Turn On", @"Cancel", nil) != NSAlertDefaultReturn) return;
+        if (NSRunAlertPanel(@"The Mac OS 9 Finder is turned off.", @"Do you want to turn it on and open a window? It will run every time Classic starts. You can turn it off again in System Preferences > Classic > Advanced.", @"Turn On", @"Cancel", nil) != NSAlertDefaultReturn) return;
         CFPreferencesSetValue(CFSTR("UseRealFinder"), kCFBooleanTrue, CFSTR("com.apple.Classic"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
         CFPreferencesSynchronize(CFSTR("com.apple.Classic"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
     }
@@ -663,6 +667,10 @@ static NSString *ClassicApplications(void)      /* where Open starts */
 - (void)applicationDidFinishLaunching:(NSNotification *)n
 {
     startHidden = [NSApp isHidden];
+    if (Away()) {
+        timer = [[NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(refresh:) userInfo:nil repeats:YES] retain];
+        startHidden = NO; [self openSetup:nil]; return;
+    }
     [NSApp setServicesProvider:self];
     system("/usr/bin/killall ClassicDockProxy >/dev/null 2>&1");   /* proxies of an earlier Classicus; remade below */
     { NSDistributedNotificationCenter *dc = [NSDistributedNotificationCenter defaultCenter];
@@ -687,7 +695,7 @@ static NSString *ClassicApplications(void)      /* where Open starts */
         }
     }
 #endif
-    if ([[[NSProcessInfo processInfo] arguments] containsObject:@"-setup"] || !ClassicInstalled() || !MacOS9Installed()) [self openSetup:nil];
+    if ([[[NSProcessInfo processInfo] arguments] containsObject:@"-setup"] || !ClassicInstalled() || Outdated() || !MacOS9Installed()) [self openSetup:nil];
     else if (![[NSUserDefaults standardUserDefaults] boolForKey:@"DontStartAtLaunch"] && !declinedStart) {
         if (RunningTBE()) [self showWindow]; else [self launchTBE]; }
     startHidden = NO;
@@ -782,7 +790,7 @@ static void AddFolder(NSMenu *m, NSString *dir, id target, int depth)      /* th
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)v
 {   /* opened again while Classic runs: show the control window; otherwise just start Classic */
-    if ([[SetupController shared] isOpen]) [[SetupController shared] show];
+    if (Away() || [[SetupController shared] isOpen]) [[SetupController shared] show];
     else if (RunningTBE() && !startup) [self showWindow]; else [self launchTBE];
     return NO;
 }
@@ -854,6 +862,9 @@ int main(int argc, char **argv)
     OwnTemporaryFolder();
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     ClassicusController *c;
+#ifndef CLASSICUS_INTEL
+    SInt32 system = 0; Gestalt(gestaltSystemVersion, &system); if (system < 0x1050) return TigerMain();
+#endif
     [NSApplication sharedApplication];
     c = [[ClassicusController alloc] init];
     [NSApp setDelegate:c];

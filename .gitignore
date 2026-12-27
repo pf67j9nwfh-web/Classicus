@@ -1,4 +1,4 @@
-# built by installer/make_installer.sh
+# built by installer/make_powerpc.sh and make_release.sh
 build/
 *.dylib
 /src/startupstub/ClassicStartupStub

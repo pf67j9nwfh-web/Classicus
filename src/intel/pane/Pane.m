@@ -275,7 +275,7 @@ static NSString *AppsFile(void) { NSString *t = [NSString stringWithContentsOfFi
 - (void)advanced:(id)s { [self startWith:[NSArray arrayWithObject:[NSNumber numberWithInt:[option indexOfSelectedItem] ? 0x31 : 0x38]]]; }     /* Space, Shift */
 - (void)rebuild:(id)s      /* the desktop databases are Classicus's own on 10.6 (desktop.c), so nothing has to restart */
 {
-    NSAlert *a = [NSAlert alertWithMessageText:@"Rebuild the desktop of which disk?" defaultButton:@"Rebuild" alternateButton:@"Cancel" otherButton:nil informativeTextWithFormat:@"Classic looks for the disk's Mac OS 9 applications and their icons again. Comments stay."];
+    NSAlert *a = [NSAlert alertWithMessageText:@"Rebuild the desktop of which disk?" defaultButton:@"Rebuild" alternateButton:@"Cancel" otherButton:nil informativeTextWithFormat:@"Classic will look for this disk's Mac OS 9 applications and their icons again. Comments will not be modified."];
     NSPopUpButton *pop = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 260, 26) pullsDown:NO] autorelease]; NSString *c = ChosenSystemFolder(), *v; NSEnumerator *e = [[[NSWorkspace sharedWorkspace] mountedLocalVolumePaths] objectEnumerator]; int i; NSMutableArray *p = [NSMutableArray array];
     while ((v = [e nextObject])) { struct statfs f;
         if (statfs([v fileSystemRepresentation], &f) || strcmp(f.f_fstypename, "hfs") || [v isEqualToString:@"/net"] || [v isEqualToString:@"/home"]) continue;

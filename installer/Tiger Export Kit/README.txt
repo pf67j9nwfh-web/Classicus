@@ -1,14 +1,15 @@
 Classicus - Tiger Export Kit
 ============================
 
-Classicus uses the Classic environment of Mac OS X 10.4 Tiger. Classicus Setup can take it from a Tiger install DVD or a
-disc image of one. If you have a PowerPC Mac that still runs Tiger instead, use this kit:
+Classicus uses the Classic environment files from Mac OS X 10.4 Tiger. Classicus Setup can take it from the Mac OS X Tiger
+installation DVD or CDs, from disc images of them, or from another partition or disk with Tiger. If you have another PowerPC
+Mac that runs Tiger, you can also use this kit:
 
-1. Copy this whole folder ("Tiger Export Kit") to the Mac with Tiger, with a USB stick or over the network.
+1. Copy this whole folder ("Tiger Export Kit") to the Mac running Mac OS X Tiger.
 
 2. There, double-click "Export from Tiger.command". After about a minute "Classicus Tiger Export.cpgz" is on the Desktop.
 
-3. Copy that file to the Mac with Leopard and drop it on the Tiger page of Classicus Setup.
+3. Copy that file to the Mac running Mac OS X Leopard and drop it on the Tiger page of Classicus Setup.
 
-Any version of Tiger for PowerPC will do (10.4 to 10.4.11). Nothing on the Mac with Tiger is changed.
-The export contains Apple's software: it is for your own Macs.
+Any version of Mac OS X Tiger for PowerPC will work (10.4 through 10.4.11). Nothing on the Mac running Mac OS X Tiger
+is modified.

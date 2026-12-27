@@ -13,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <math.h>
 #include <sys/time.h>
 
 
@@ -3691,11 +3692,12 @@ static void cl_clip_promised(void)
 }
 #define TBE_DragKeeper ((void *)0x5e05bc90)
 static int cl_drag_log(void) { static int v = -1; if (v < 0) { const char *c = cfg_get("CLASSICUS_DRAG_LOG"); v = c ? atoi(c) : 0; } return v; }
-static PasteboardRef cl_drag_pb;
+static PasteboardRef cl_drag_pb; static int cl_pictures(void); static CFStringRef cl_picture_of(CFStringRef);
 static OSStatus cl_drag_keeper(PasteboardRef pb, PasteboardItemID item, CFStringRef flavor, void *ctx)
 {
     OSStatus e; char t[128] = ""; if (flavor) CFStringGetCString(flavor, t, sizeof t, kCFStringEncodingUTF8);
     if (cl_drag_log()) fprintf(stderr, "[drag] %.3f keeper(item %lx, %s) called on thread %p\n", CFAbsoluteTimeGetCurrent(), (unsigned long)item, t, pthread_self());
+    flavor = cl_picture_of(flavor);
     e = ((cl_keeper_fn)TBE_DragKeeper)(pb, item, flavor, ctx);
     if (cl_drag_log()) fprintf(stderr, "[drag] %.3f keeper(%s) = %ld\n", CFAbsoluteTimeGetCurrent(), t, (long)e);
     return e;
@@ -3767,20 +3769,64 @@ static long cl_##fn(long proc,long win,long c,long d,long e,long f,long g,long h
 DYLD_INTERPOSE(cl_##fn, fn)
 CL_DRAG_REMOVE(CoreDragRemoveTrackingHandler)
 CL_DRAG_REMOVE(CoreDragRemoveReceiveHandler)
+/* PNG and TIFF are promised with the PICT (cl_put_pictures): keeping that promise makes them too */
+static CFStringRef cl_picture_of(CFStringRef f) { return cl_pictures() && f && (CFEqual(f, CFSTR("public.png")) || CFEqual(f, CFSTR("public.tiff"))) ? CFSTR("com.apple.pict") : f; }
+static OSStatus cl_clip_keeper(PasteboardRef pb, PasteboardItemID item, CFStringRef flavor, void *ctx) { return cl_keeper ? cl_keeper(pb, item, cl_picture_of(flavor), ctx) : badPasteboardFlavorErr; }
 static OSStatus cl_PasteboardSetPromiseKeeper(PasteboardRef pb, PasteboardPromiseKeeperProcPtr fn, void *ctx)
 {
     /* A drag has its own pasteboard and keeper. Those promises are kept when the drop asks for them; keeping them from
        the clipboard's thread asked Mac OS 9 for data in the middle of the drag, or of a drag already disposed of. */
     if ((void *)fn == TBE_DragKeeper) { cl_drag_pb = pb; return PasteboardSetPromiseKeeper(pb, (PasteboardPromiseKeeperProcPtr)cl_drag_keeper, ctx); }
     cl_keeper = (cl_keeper_fn)fn; cl_keeper_ctx = ctx;
-    return PasteboardSetPromiseKeeper(pb, fn, ctx);
+    return PasteboardSetPromiseKeeper(pb, (PasteboardPromiseKeeperProcPtr)cl_clip_keeper, ctx);
 }
 DYLD_INTERPOSE(cl_PasteboardSetPromiseKeeper, PasteboardSetPromiseKeeper)
+/* ---- Pictures from Mac OS 9 ----
+   It has them only as PICT. On 10.6 the pasteboard makes PNG and TIFF of that for the program that asks, but in a PowerPC program its converter puts the bytes of each
+   pixel in the wrong order: red turns into cyan, and black or 16-bit pictures become transparent. 10.4 and 10.5 don't convert: programs that only know PNG or TIFF got nothing.
+   So Classic gives both itself, drawn with QuickDraw's own call, in the picture's own resolution. */
+static CFDataRef cl_pict_as(CFDataRef pict, CFStringRef type)
+{
+    CGDataProviderRef pr = CGDataProviderCreateWithCFData(pict); QDPictRef q = pr ? QDPictCreateWithProvider(pr) : 0;
+    CGColorSpaceRef cs = 0; CFMutableDataRef out = 0; CGContextRef cx = 0; CGImageRef im = 0; CGImageDestinationRef ds; CGRect r; float xr = 72, yr = 72; double w, h;
+    if (q) {
+        r = QDPictGetBounds(q); QDPictGetResolution(q, &xr, &yr); if (!(xr >= 72 && xr <= 1200)) xr = 72; if (!(yr >= 72 && yr <= 1200)) yr = 72;
+        w = floor(r.size.width * xr / 72 + .5); h = floor(r.size.height * yr / 72 + .5);
+        if (w * h > 16e6) { w = r.size.width; h = r.size.height; xr = yr = 72; }
+        if (w >= 1 && h >= 1 && w * h <= 32e6 && (cs = CGColorSpaceCreateDeviceRGB())) cx = CGBitmapContextCreate(0, (size_t)w, (size_t)h, 8, (size_t)w * 4, cs, kCGImageAlphaNoneSkipFirst);
+        if (cx) {
+            CGContextSetRGBFillColor(cx, 1, 1, 1, 1); CGContextFillRect(cx, CGRectMake(0, 0, w, h));
+            if (!QDPictDrawToCGContext(cx, CGRectMake(0, 0, w, h), q)) im = CGBitmapContextCreateImage(cx);
+            CGContextRelease(cx);
+        }
+        QDPictRelease(q);
+    }
+    if (im && (out = CFDataCreateMutable(0, 0))) {
+        const void *k[2] = { kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight }, *v[2] = { CFNumberCreate(0, kCFNumberFloatType, &xr), CFNumberCreate(0, kCFNumberFloatType, &yr) };
+        CFDictionaryRef d = CFDictionaryCreate(0, k, v, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); int ok = 0;
+        if ((ds = CGImageDestinationCreateWithData(out, type, 1, 0))) { CGImageDestinationAddImage(ds, im, d); ok = CGImageDestinationFinalize(ds); CFRelease(ds); }
+        CFRelease(d); CFRelease(v[0]); CFRelease(v[1]); if (!ok) { CFRelease(out); out = 0; }
+    }
+    if (im) CGImageRelease(im); if (cs) CGColorSpaceRelease(cs); if (pr) CGDataProviderRelease(pr);
+    return out;
+}
+static void cl_put_pictures(PasteboardRef pb, PasteboardItemID item, CFDataRef pict)     /* 0: a promise, kept with the PICT's */
+{
+    static const CFStringRef t[2] = { CFSTR("public.png"), CFSTR("public.tiff") }; int i;
+    for (i = 0; i < 2; i++) {
+        PasteboardFlavorFlags f = 0; CFDataRef d; OSStatus e = PasteboardGetItemFlavorFlags(pb, item, t[i], &f);
+        if (!e && !(f & (kPasteboardFlavorSystemTranslated | kPasteboardFlavorPromised))) continue;     /* the program has one of its own */
+        if (!pict) { if (e || (f & kPasteboardFlavorSystemTranslated)) PasteboardPutItemFlavor(pb, item, t[i], NULL, 0); continue; }
+        if ((d = cl_pict_as(pict, t[i]))) { PasteboardPutItemFlavor(pb, item, t[i], d, 0); CFRelease(d); }
+    }
+}
+static int cl_pictures(void) { static int v = -1; if (v < 0) { const char *c = cfg_get("CLASSICUS_PICTURES"); v = c ? atoi(c) : 1; } return v; }
 static OSStatus cl_PasteboardPutItemFlavor(PasteboardRef pb, PasteboardItemID item, CFStringRef flavor, CFDataRef data, PasteboardFlavorFlags flags)
 {
     if (pb == cl_drag_pb && flavor && cfg_get("CLASSICUS_DRAG_SKIP")) { char t[128] = ""; CFStringGetCString(flavor, t, sizeof t, kCFStringEncodingUTF8); if (strstr(cfg_get("CLASSICUS_DRAG_SKIP"), t)) { fprintf(stderr, "[drag] skipped %s\n", t); return 0; } }
     if (pb == cl_drag_pb && cfg_get("CLASSICUS_DRAG_FLAGS")) flags = strtoul(cfg_get("CLASSICUS_DRAG_FLAGS"), 0, 0);
     OSStatus r = PasteboardPutItemFlavor(pb, item, flavor, data, flags);
+    if (r == noErr && flavor && cl_pictures() && CFEqual(flavor, CFSTR("com.apple.pict"))) cl_put_pictures(pb, item, data);
     static int keep = -1;
     if (keep < 0) { const char *v = cfg_get("CLASSICUS_KEEP_PROMISES"); keep = v ? atoi(v) : cl_is_105(); }
     if (pb == cl_drag_pb) {

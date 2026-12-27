@@ -1,8 +1,9 @@
 #!/bin/sh
-# classicus-intel install <tiger|-> <os9|-> [paper|-] [disk]     for Classicus Setup on an Intel Mac with Mac OS X 10.4 to 10.6
+# classicus-intel install <tiger|-> <os9|-> [paper|-] [disk|-] [<languages>|-] [<Classicus.app>|-] [<process>]     for Classicus Setup on an Intel Mac with Mac OS X 10.4 to 10.6
 # classicus-intel connect | remove                 put the Finder hook and the preference pane in place; take everything out
 # classicus-intel paper on|off                     the printer "Classicus Paper", which makes PDF files
-#   <tiger> is a source for classicus-tiger, <os9> is pkg:<package>, arc: or arcf:<archive> or folder:<System Folder to copy>
+#   <tiger> is a source for classicus-tiger, <languages> the disc of the Tiger CDs with Classic's other languages,
+#   <Classicus.app> is given when Setup runs from the disk image: it goes to the Applications folder; <process> is that Setup, <os9> is pkg:<package>, arc: or arcf:<archive> or folder:<System Folder to copy>
 #
 # Everything goes to the user's own "Library/Application Support/Classicus"; nothing in Mac OS X is changed and no administrator
 # is needed. Mac OS 9 gets a disk image there, or with "disk" it goes on the startup disk ("/System Folder" and "/Applications (Mac OS 9)",
@@ -95,14 +96,22 @@ W=`mktemp -d "$S/setup.XXXXXX"` || fail "There is no room for temporary files."
 exec 3>&1; main() {
 date; echo "$*"
 [ "`uname -p`" = i386 ] || fail "This version of Classicus is for Intel Macs."
-[ "`sysctl -n hw.optional.x86_64 2>/dev/null`" = 1 ] || fail "Classicus needs a 64-bit Intel processor: Core 2 Duo, Xeon or newer. The first Intel Macs, with a Core Duo or Core Solo, are 32-bit."
+[ "`sysctl -n hw.optional.x86_64 2>/dev/null`" = 1 ] || fail "Classicus needs a 64-bit Intel processor: Core 2 Duo, Xeon, or newer (i-Series). The 32-bit only Core Solo and Core Duo processors are not supported."
 case "`sw_vers -productVersion`" in 10.[456]|10.[456].*) ;; *) fail "This version of Classicus is for Mac OS X 10.4 to 10.6." ;; esac
 [ -e /usr/libexec/oah/translate ] || fail "Rosetta isn't installed. It is in the Optional Installs of the Snow Leopard disc, or open any PowerPC application, which offers to install it."
 tbe_running && fail "Classic is running. Stop it first, then try again."
+if [ "${7:--}" != - ]; then
+  echo "SAY Copying Classicus to the Applications folder"; D=/Applications; [ -w "$D" ] || { D="$HOME/Applications"; mkdir -p "$D"; }; N="$D/Classicus.app"
+  ps -axww -o pid,command | grep 'Classicus.app/Contents/MacOS/[C]lassicus' | while read p c; do [ "$p" = "$8" ] || kill $p 2>/dev/null; done
+  rm -rf "$N.new"; ditto --rsrc "$7" "$N.new" && rm -rf "$N" && mv "$N.new" "$N" || fail "Classicus couldn't be copied to the Applications folder."
+  for i in CoreServices ApplicationServices; do i=/System/Library/Frameworks/$i.framework/Frameworks/LaunchServices.framework/Support/lsregister; [ -x $i ] && $i -f "$N"; done     # 10.4 has it in the second
+  B="$N/Contents/Resources"; echo "APP $N"
+fi
 P0=0
-if [ "$2" != - ]; then
+if [ "$2" != - ] || [ "${6:--}" != - ]; then
+  n=-; [ -d "$CS" ] && n=$S       # what is installed keeps its languages
   m=85; [ "$3" != - ] && m=45
-  { sh "$B/classicus-tiger" get "$2" "$W/Apple.cpgz"; echo "EXIT $?"; } | { r=1; while read l; do
+  { sh "$B/classicus-tiger" get "$2" "$W/Apple.cpgz" "${6:--}" "$n"; echo "EXIT $?"; } | { r=1; while read l; do
     case $l in PROGRESS*) n=${l#PROGRESS }; echo "PROGRESS $((n * m / 100))" ;; EXIT*) r=${l#EXIT } ;; *) echo "$l" ;; esac; done; exit $r; } || { rm -rf "$W"; exit 1; }
   mkdir "$W/a"; ditto -x -z --rsrc "$W/Apple.cpgz" "$W/a" || fail "The Classic files can't be read."
   rm -rf "$CS"; ditto --rsrc "$W/a/Classic Startup.app" "$CS" && mv "$T" "$T.orig" || fail "Couldn't copy Classic Startup.app."

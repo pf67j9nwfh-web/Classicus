@@ -1,13 +1,16 @@
 #!/bin/sh
 # classicus-setup install | uninstall | status
-# classicus-setup app                         just Classicus.app, whose Setup does the rest
 # classicus-setup paper on|off                the simulated printer "Classicus Paper", which makes PDF files
-# classicus-setup guided <tiger|-> <os9|-> [paper]    for Classicus Setup: <tiger> is a source for classicus-tiger, <os9> is
+# classicus-setup guided <tiger|-> <os9|-> <paper|-> <languages|-> <Classicus.app|-> <process>    for Classicus Setup: <tiger> is a source for classicus-tiger, <languages>
+#                                             the disc of the Tiger CDs with Classic's other languages, <os9> is
 #                                             pkg:<package>, arc: or arcf:<zip or tar archive> or folder:<System Folder to copy>
+#
+#                                             <Classicus.app> and <process> are the Setup that runs it: its parts (Contents/Resources/PowerPC/
+#                                             Classicus) go to /Library/Classicus, and itself to /Applications if it isn't there.
 #
 # Puts the Classic environment of Mac OS X 10.4 onto this Mac OS X 10.5 PowerPC system, or takes it off again.
 # On Mac OS X 10.4, which has Classic, "install" only adds to it: TruBlueEnvironment and the Classic pane load Classicus's libraries.
-# Run as root. The Classicus package's postflight runs "install"; "Uninstall Classicus" runs "uninstall".
+# Run as root. Classicus Setup runs "guided"; "install" puts the installed parts in place again; "Uninstall Classicus" runs "uninstall".
 #
 # Apple's own files are not part of Classicus. They come from /Library/Classicus/Apple.cpgz, an archive that Classicus Setup
 # makes (with classicus-tiger) from a Mac OS X 10.4 disc or disk, or the Tiger Export Kit on a Mac with 10.4: Classic Startup.app, SharedIP.kext, Classic.prefPane,
@@ -51,9 +54,22 @@ place() { cp "$1" "$2.classicus-new" && chown root:wheel "$2.classicus-new" && c
 restart_ui() { killall Finder Dock SystemUIServer 2>/dev/null; return 0; }
 forget_pane_cache() { rm -f /Users/*/Library/Caches/com.apple.preferencepanes.* /Library/Caches/com.apple.preferencepanes.* 2>/dev/null; return 0; }
 
-install_app() {
-  rm -rf $APP; ditto -x -z --rsrc $L/share/Classicus.app.cpgz /Applications || die "couldn't install Classicus.app"
-  chown -R root:admin $APP; chmod -R u=rwX,go=rX $APP; $LSREG -f $APP
+# From Classicus.app into /Library/Classicus. Apple's files, the settings and the note about what was here before stay.
+FROM=`cd "\`dirname "$0"\`/.." && pwd`
+parts_in_place() {
+  [ "$FROM" = $L ] && return 0
+  [ -f "$FROM/version" ] || die "Classicus isn't complete. Please get it again."
+  mkdir -p $L && rm -rf $L/bin $L/share "$L/Export Kits"
+  for i in "$FROM"/*; do b=`basename "$i"`; rm -rf "$L/$b.new"; ditto --rsrc "$i" "$L/$b.new" && rm -rf "$L/$b" && mv "$L/$b.new" "$L/$b" || die "Classicus couldn't be copied to /Library."; done
+  chown -R root:wheel $L; chmod -R u=rwX,go=rX $L
+  rm -rf /Library/Receipts/Classicus.pkg "/Library/Receipts/Classicus with Apple files.pkg" /Library/Receipts/boms/net.classicus.pkg.bom; pkgutil --forget net.classicus.pkg >/dev/null 2>&1; return 0     # up to 1.1 it was a package
+}
+app_in_place() {   # Classicus.app that Setup runs from, its process
+  ps axww -o pid,command | grep 'Classicus.app/Contents/MacOS/[C]lassicus' | while read p c; do [ "$p" = "$2" ] || kill $p 2>/dev/null; done
+  [ "$1" = - ] || [ "$1" = $APP ] && return 0
+  echo "SAY Copying Classicus to the Applications folder"; rm -rf $APP.new
+  ditto --rsrc "$1" $APP.new && rm -rf $APP && mv $APP.new $APP || die "Classicus couldn't be copied to the Applications folder."
+  chown -R root:admin $APP; chmod -R u=rwX,go=rX $APP; $LSREG -f $APP; return 0
 }
 
 # "Classicus Paper": a printer that needs no printer. Each job becomes a PDF in /Users/Shared/Classicus Paper.
@@ -116,15 +132,16 @@ install_os9() {   # kind:path
 do_guided() {
   need_root; LOG=/var/log/classicus_install.log
   classic_running && die "Classic is running. Stop it first, then try again."
-  { date; echo "guided $1 $2 $3"; } > $LOG
-  { guided_steps "$1" "$2" "$3"; } 2>&1 | tee -a $LOG
+  { date; echo "guided $*"; } > $LOG
+  { parts_in_place; app_in_place "${5:--}" "${6:-0}"; guided_steps "$1" "$2" "${3:--}" "${4:--}"; } 2>&1 | tee -a $LOG
 }
 guided_steps() {
   GUIDED=1; P0=0
-  if [ "$1" != - ]; then
+  if [ "$1" != - ] || [ "$4" != - ]; then
+    n=-; [ -d "$CS" ] && n=/; [ -f $L/Apple.cpgz ] && n=$L/Apple.cpgz       # what is installed keeps its languages
     # Setup's bar: Tiger up to 45 (or 85 without Mac OS 9), Mac OS 9 up to 90
     m=85; [ "$2" != - ] && m=45
-    { sh $L/bin/classicus-tiger get "$1" $L/Apple.cpgz.new; echo "EXIT $?"; } | { r=1; while read l; do
+    { sh $L/bin/classicus-tiger get "$1" $L/Apple.cpgz.new "$4" "$n"; echo "EXIT $?"; } | { r=1; while read l; do
         case $l in PROGRESS*) n=${l#PROGRESS }; echo "PROGRESS $((n * m / 100))" ;; EXIT*) r=${l#EXIT } ;; *) echo "$l" ;; esac; done; exit $r; } || { rm -f $L/Apple.cpgz.new; exit 1; }
     mv -f $L/Apple.cpgz.new $L/Apple.cpgz; P0=$m
     [ -f $PRE ] || for i in "$CS" "$PANE" "$MENU" "$KEXT"; do [ -e "$i" ] && echo "$i"; done > $PRE
@@ -137,9 +154,8 @@ guided_steps() {
   [ "$3" = paper ] && { paper_on || say "the printer Classicus Paper couldn't be added"; }
   echo "PROGRESS 100"; echo DONE
 }
-do_app() { need_root; tiger && die "this Mac has no Classic: install it from the Tiger disc"; killall Classicus ClassicDockProxy 2>/dev/null; sleep 1; install_app; chown -R root:wheel $L; chmod -R go-w $L; }
 
-# 10.4: the parts that aren't for it go away again (the package is the same for 10.5)
+# 10.4: the parts that aren't for it go away again (they are the same for 10.5)
 install_tiger() {
   [ "`uname -p`" = powerpc ] || die "this needs a PowerPC Mac"
   classic_running && die "Classic is running. Stop it first (Classic menu > Stop Mac OS 9)."
@@ -155,7 +171,7 @@ install_tiger() {
     patch_macho "$b.classicus-orig" "$W/ui" --weak --add-dylib $L/libclassicus_ui.dylib && place "$W/ui" "$b" 755 || say "WARNING: couldn't patch the Classic pane"
   fi
   [ -e $L/shim.conf ] || cp $L/share/shim.conf $L/shim.conf
-  rm -rf $L/share/ClassicStartupStub $L/share/Classicus.app.cpgz $L/share/InputManager "$L/Export Kits" $L/libclassicus_ls.dylib $L/bin/gzfeed $L/bin/classicus-tiger $L/bin/classicus-os9 $L/bin/forget_classic.py
+  rm -rf $L/share/ClassicStartupStub $L/share/InputManager $L/libclassicus_ls.dylib $L/bin/gzfeed $L/bin/classicus-tiger $L/bin/classicus-os9 $L/bin/forget_classic.py
   chown -R root:wheel $L; chmod -R go-w $L
   patch_macho "$TBE.orig" "$W/tbe" --add-dylib $L/libclassicus_tbeshim.dylib && place "$W/tbe" "$TBE" 4755 || die "couldn't patch TruBlueEnvironment"
   forget_pane_cache; rm -f /tmp/classicus_tbe.log
@@ -168,7 +184,7 @@ uninstall_tiger() {
   paper_off
   # UseRealFinder alone would only give system error 41
   u=`stat -f %Su /dev/console`; [ "$u" != root ] && su "$u" -c "/usr/bin/defaults -currentHost delete com.apple.Classic UseRealFinder" 2>/dev/null
-  forget_pane_cache; rm -f /tmp/classicus_tbe.log; rm -rf /Library/Receipts/Classicus.pkg $L
+  forget_pane_cache; rm -f /tmp/classicus_tbe.log; rm -rf /Library/Receipts/Classicus.pkg "/Library/Receipts/Classicus with Apple files.pkg" $L
   echo "classicus-setup: removed. Classic is as Apple made it again."
 }
 do_install() {
@@ -188,10 +204,12 @@ do_install() {
 
   # 1. Classic itself
   if [ ! -e "$CS" ]; then
-    [ -d "$A/Classic Startup.app" ] || die "Apple's Classic Startup.app is missing. Open Classicus, which gets it from a Tiger disc."
+    [ -d "$A/Classic Startup.app" ] || die "Apple's Classic Startup.app is missing. Open Classicus."
     say "installing Classic Startup.app"
     ditto --rsrc "$A/Classic Startup.app" "$CS" && chown -R root:wheel "$CS" || die "couldn't copy Classic Startup.app"
   fi
+  for i in "$A/Classic Startup.app/Contents/Resources/"*.lproj; do d="$CS/Contents/Resources/`basename "$i"`"       # languages that it lacks
+    [ -d "$i" ] && [ ! -e "$d" ] && ditto --rsrc "$i" "$d" && chown -R root:wheel "$d"; done
   o="$TBE.orig"; [ -e "$o" ] || o="$TBE"
   [ "`md5 -q "$o"`" = $TBE_MD5 ] || die "this Classic Startup.app isn't the one from Mac OS X 10.4, which Classicus needs"
   [ -e "$TBE.orig" ] || cp -p "$TBE" "$TBE.orig" || die "couldn't keep the original TruBlueEnvironment"
@@ -235,10 +253,7 @@ do_install() {
   rm -rf $IM; mkdir -p $IM && ditto $L/share/InputManager $IM
   chown -R root:admin $IM; chmod -R u=rwX,go=rX $IM; chown root:admin /Library/InputManagers; chmod 755 /Library/InputManagers
 
-  # 6. Classicus.app
-  # a copy that is still running would keep working next to the new one (two Dock icons for every application)
-  # (Classicus Setup, though, is Classicus: it was installed just before)
-  if [ -n "$GUIDED" ]; then killall ClassicDockProxy 2>/dev/null; else killall Classicus ClassicDockProxy 2>/dev/null; sleep 1; install_app; fi
+  killall ClassicDockProxy 2>/dev/null       # Classicus makes them again
 
   [ -e $L/shim.conf ] || cp $L/share/shim.conf $L/shim.conf
   chown -R root:wheel $L; chmod -R go-w $L
@@ -273,7 +288,7 @@ do_uninstall() {
   touch /System/Library/Extensions
   forget_pane_cache
   rm -f /tmp/classicus_tbe.log /tmp/classicus_ls.log /tmp/classicus_ui.log
-  rm -rf /Library/Receipts/Classicus.pkg /Library/Receipts/boms/net.classicus.pkg.bom
+  rm -rf /Library/Receipts/Classicus.pkg "/Library/Receipts/Classicus with Apple files.pkg" /Library/Receipts/boms/net.classicus.pkg.bom
   pkgutil --forget net.classicus.pkg >/dev/null 2>&1
   restart_ui
   rm -rf $L
@@ -297,10 +312,9 @@ do_status() {
 case "$1" in
   install) do_install ;;
   uninstall) do_uninstall ;;
-  app) do_app ;;
-  guided) do_guided "$2" "$3" "$4" ;;
+  guided) shift; do_guided "$@" ;;
   paper) need_root; case "$2" in on) paper_on || die "the printer couldn't be added" ;; off) paper_off ;; *) echo "usage: classicus-setup paper on|off" >&2; exit 2 ;; esac ;;
   status) do_status ;;
-  *) echo "usage: classicus-setup install | uninstall | status | app | paper on|off | guided <tiger|-> <os9|-> [paper]" >&2; exit 2 ;;
+  *) echo "usage: classicus-setup install | uninstall | status | paper on|off | guided ..." >&2; exit 2 ;;
 esac
 exit

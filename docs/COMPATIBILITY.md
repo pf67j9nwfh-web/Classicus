@@ -1,6 +1,6 @@
 # Classicus compatibility
 
-Classicus 1.1.1, with Mac OS 9.2.2.
+Classicus 1.1.2, with Mac OS 9.2.2.
 
 | Mac | Mac OS X | |
 |---|---|---|
@@ -128,6 +128,8 @@ On the PowerBook G4 with 10.5.8, the MacBook Pro with 10.6.8 and the virtual Int
 | Clipboard both ways, documents, disk images, hide and show, number of colours, the Mac OS 9 Finder, 3D | Work |
 | Tiger on CDs | On the PowerBook G4 with 10.5.8, with images of the four CDs: Disc 1 alone (English), Disc 1 and Disc 2 together, and Disc 2 added later for a Japanese Mac OS 9. The files are the same as from the DVD. |
 | Languages | Classic starts with Mac OS 9's language set to each of the 49 numbers for languages and regions on the PowerBook, and to four on the virtual Mac with Tiger. That was an English Mac OS 9 that was told to be another. |
+| Original Mac OS 9.2.2 in 16 versions, from Apple's disc "Mac OS 9 Install Disc" | US and International English, German, French, Spanish, Italian, Dutch, Swedish, Danish, Norwegian, Finnish, Brazilian Portuguese, Japanese, Korean, Simplified and Traditional Chinese, each on a disk image on the PowerBook G4 with 10.5.8: Classic puts its files in, starts, and SimpleText opens with its menus in that language. Nothing more was tried with most of them. |
+| Setup with that disc | As an .iso and as a mounted disc: Setup lists the 16 versions, with the one in the language of Mac OS X chosen (tried with English and Japanese). French installed from it and started: on the virtual Mac with 10.5.8 as a second disk image, and on the PowerBook G4 with 10.5.8 beside the English System Folder. |
 | An original Japanese Mac OS 9.2.2, everything Apple's CD installs | On the PowerBook G4 with 10.5.8: works. Installing it from its CD with Classic, Classic's own Japanese files, the Finder, Kotoeri, SimpleText, Graphing Calculator, documents, Japanese text through the clipboard both ways, printing. On the one with 10.4.11 and the virtual Mac with 10.5.8: starting, typing and printing work. The installer stopped at a help disk image that Classic can't open; Mac OS 9 was complete by then. In a later attempt on the PowerBook with 10.5.8, the installer from the CD stopped because it couldn't find its own files. |
 | Mac OS 9 in two languages on one Mac | On the PowerBook G4 with 10.5.8: an English Mac OS 9, and a copy of it that was told to be Japanese on another disk. Classic gives each its own files, and starts with the one that is chosen in System Preferences > Classic, back and forth. |
 

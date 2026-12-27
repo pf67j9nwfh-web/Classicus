@@ -100,12 +100,12 @@ originals back. `defaults -currentHost write com.apple.Classic ClassicusColors -
   Swedish, Danish, Norwegian, Finnish, Portuguese, Japanese, Korean, Simplified and Traditional Chinese. Setup takes all of them from a Tiger DVD, whatever
   language the disc is in. In the set of four CDs, Disc 1 has Classic in English and Disc 2 has the other languages: use both. A Mac OS 9 in another language, such as Polish or Russian, which Apple's Classic refuses, starts with the English files.
   If Classic says that it can't start with a Mac OS 9 in your language yet, open Setup and choose a Tiger DVD, or Disc 2 of the CDs: a disk with Tiger, or an export
-  from it, has only the languages that were installed there. Tested with an original Japanese Mac OS 9.2.2 on Leopard on a PowerBook G4:
-  its Finder, typing with Kotoeri, the clipboard, printing. For the other languages, only with an English Mac OS 9 changed to say that it is in each of them. Classicus's own windows are in English. Several copies of Mac OS 9 in different languages can be on one Mac, each in a System Folder of its own. Choose the one to use in System Preferences > Classic; Classic runs one at a time.
+  from it, has only the languages that were installed there. Tested with an original Mac OS 9.2.2 in each of the 15 languages, on Leopard on a PowerBook G4: Classic starts, and SimpleText opens.
+  With the Japanese one also its Finder, typing with Kotoeri, the clipboard and printing. Classicus's own windows are in English. Several copies of Mac OS 9 in different languages can be on one Mac, each in a System Folder of its own. Choose the one to use in System Preferences > Classic; Classic runs one at a time.
 
 ## Install
 
-Open `Classicus 1.1.1.dmg`.
+Open `Classicus 1.1.2.dmg`.
 
 Open **Classicus** right on the disk image, or drag it to Applications and open it there. Both do the same, on Intel and on PowerPC Macs: opened on the
 disk image, Classicus Setup puts Classicus into Applications itself.
@@ -123,7 +123,10 @@ Classicus Setup then goes through these steps:
 2. **Mac OS 9** (optional): Setup looks for System Folders of 9.1 or later on all disks, whatever they are called. If there is one,
    just continue; if there are several, choose. Otherwise drop a Mac OS 9 installer package (`.pkg`, `.mpkg`), a zip or tar archive
    or disc image with one, or a disk, folder or archive with a System Folder. Setup goes by what is inside, not by the name, so any
-   language or variant will do. A button opens a page of the Macintosh Repository that keeps such packages. **Skip** is fine too.
+   language or variant will do. If there are several, as on Apple's disc with 16 versions, the one in the language of your Mac OS X is chosen;
+   pick another from the list if you like. To add a second language later, open Setup again and choose the disc again.
+   Setup can open two web pages that have Mac OS 9: the [Internet Archive](https://archive.org/details/macos9installdisc), with that whole disc (3.7 GB),
+   and the [Macintosh Repository](http://www.macintoshrepository.org/1262-mac-os-9-2-2-classic-multilingual-dvd-installer-for-panther-and-tiger), with single packages. **Skip** is fine too.
 3. **Install**: about two minutes from a DVD image. **Classicus Paper**, a printer that makes PDF files, is optional. On an Intel Mac you also
    choose where Mac OS 9 goes: see [Where Mac OS 9 can be](#where-mac-os-9-can-be).
 
@@ -164,13 +167,16 @@ When Setup installs Mac OS 9 on an Intel Mac, you choose between
 To move from the disk image to the disk later, stop Classic, copy both folders from the disk image to the startup disk in the Finder, and choose the
 new one in System Preferences > Classic.
 
+On a PowerPC Mac, Setup installs Mac OS 9 on the startup disk. If there is a System Folder already, the new one goes beside it, with its applications in a folder of their own
+(`System Folder 2` and `Applications (Mac OS 9) 2`, or whatever they are called in that language).
+
 ## Build
 
 The disk image is built in two steps, because it has parts for both kinds of Macs:
 
 ```sh
 installer/make_powerpc.sh       # on a PowerPC Mac with 10.5, Xcode 3 and the 10.4u SDK: build/PowerPC.tgz
-installer/make_release.sh       # on an Intel Mac with 10.6, Xcode 3 and its 10.4u and 10.5 SDKs, with PowerPC.tgz in build: build/Classicus 1.1.1.dmg
+installer/make_release.sh       # on an Intel Mac with 10.6, Xcode 3 and its 10.4u and 10.5 SDKs, with PowerPC.tgz in build: build/Classicus 1.1.2.dmg
 ```
 
 `src/intel/build.sh` builds just the application, without the parts for PowerPC Macs. `src/intel/tests` has test programs for its processor: `vtest` compares it with results

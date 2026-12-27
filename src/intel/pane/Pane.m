@@ -177,7 +177,7 @@ static NSString *AppsFile(void) { NSString *t = [NSString stringWithContentsOfFi
 - (void)gotFolders:(NSArray *)a
 {
     NSMutableArray *t = [NSMutableArray array]; NSEnumerator *e = [a objectEnumerator]; NSString *p, *c = ChosenSystemFolder(); NSUInteger i;
-    while ((p = [e nextObject])) [t addObject:[NSString stringWithFormat:@"%@: %@ (%@)", Volume(p), [p lastPathComponent], VersionText(SystemVersion(p))]];
+    while ((p = [e nextObject])) [t addObject:FolderTitle(p)];
     [paths release]; paths = [a retain]; [folders release]; folders = [t retain]; [folderTable reloadData];
     i = c ? [paths indexOfObject:c] : NSNotFound; if (i != NSNotFound) [folderTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
 }

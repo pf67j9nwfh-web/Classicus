@@ -1,12 +1,12 @@
 #!/usr/bin/python
 """classicus-os9 look <item>    is there a Mac OS 9 to install in it? Prints one line: pkg:<package>, arc:<archive with a package>, arcf:<archive
-                             with a System Folder>, sit:, or none
+                             with a System Folder>, sit:, or none. Several packages, as on a disc with many languages: a line for each
 classicus-os9 find <folder>  the same for an unpacked archive: pkg:<package> or folder:<System Folder>
 classicus-os9 payloads <flat package> <folder>   puts the package's Payload files there, for a Mac OS X without xar (10.4)
 
 Names don't matter, many variants are around. What counts is what is inside: a folder with the Finder and a System or
 Mac OS ROM file next to it. Packages: old and new ones (.pkg, .mpkg, bundles and flat files). Archives: zip and tar, with such
-a package or a System Folder itself. A folder or disk is searched two levels deep."""
+a package or a System Folder itself. A folder or disk is searched two levels deep, for packages three ("OS 9/Packages" on Apple's disc)."""
 import os, shutil, struct, sys, tempfile, zlib       # Python 2.3 of 10.4 has to do
 
 TAR = ('.tar', '.tgz', '.tar.gz', '.tbz', '.tar.bz2'); SIT = ('.sit', '.sitx', '.hqx', '.bin', '.sea')
@@ -108,9 +108,17 @@ def walk(p, depth):     # the item, then what is in it
         for n in ls(p):
             for x in walk(n, depth - 1): yield x
 def look(p):
-    items = list(walk(p, 2))[:3000]
-    for i in items:
-        if is_pkg(i): return 'pkg:' + i
+    items = []; deep = []
+    for i in walk(p, 2):
+        items.append(i)
+        if len(items) >= 3000: break
+    pkgs = [i for i in items if is_pkg(i)]
+    if not pkgs:
+        for i in walk(p, 3):
+            deep.append(i)
+            if len(deep) >= 6000: break
+        seen = dict([(i, 1) for i in items]); pkgs = [i for i in deep if i not in seen and is_pkg(i)]
+    if pkgs: return '\n'.join(['pkg:' + i for i in pkgs])
     for i in items:
         k = is_arc(i)
         if k: return k + i

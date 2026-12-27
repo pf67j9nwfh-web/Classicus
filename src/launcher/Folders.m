@@ -85,6 +85,21 @@ static NSString *SystemLanguage(NSString *folder)
     for (i = 0; i < sizeof l / sizeof *l; i++) if (l[i].n == n) return l[i].lproj;
     return nil;
 }
+/* that language's name, or nil if Classic has no files for it */
+static NSString *LanguageName(NSString *folder)
+{
+    static const struct { NSString *lproj, *name; } l[] = { { @"sv", @"Swedish" }, { @"da", @"Danish" }, { @"pt", @"Portuguese" }, { @"no", @"Norwegian" }, { @"fi", @"Finnish" }, { @"zh_TW", @"Traditional Chinese" }, { @"ko", @"Korean" },
+        { @"zh_CN", @"Simplified Chinese" } };
+    NSString *n = SystemLanguage(folder); unsigned i;
+    for (i = 0; n && i < sizeof l / sizeof *l; i++) if ([n isEqualToString:l[i].lproj]) return l[i].name;
+    return n;
+}
+/* for a list of several: the disk, the folder, its version, and its language if that isn't English */
+static NSString *FolderTitle(NSString *f)
+{
+    NSString *n = LanguageName(f);
+    return [NSString stringWithFormat:@"%@: %@ (%@%@)", Volume(f), [f lastPathComponent], VersionText(SystemVersion(f)), n && ![n isEqualToString:@"English"] ? [@", " stringByAppendingString:n] : @""];
+}
 /* a folder of the System Folder by its type: it has another name in other languages, which the System file's list 'nfd#' has (see tbeshim.c) */
 NSString *FolderOfType(NSString *folder, OSType t, NSString *english)
 {
@@ -109,13 +124,10 @@ NSString *FolderOfType(NSString *folder, OSType t, NSString *english)
 /* the language of the chosen Mac OS 9, if 10.4 has Classic's files for it, but they aren't here */
 NSString *MissingLanguage(NSString *classicStartup)
 {
-    static const struct { NSString *lproj, *name; } l[] = { { @"sv", @"Swedish" }, { @"da", @"Danish" }, { @"pt", @"Portuguese" }, { @"no", @"Norwegian" }, { @"fi", @"Finnish" }, { @"zh_TW", @"Traditional Chinese" }, { @"ko", @"Korean" },
-        { @"zh_CN", @"Simplified Chinese" } };
-    NSString *c = ChosenSystemFolder(), *n; unsigned i;
+    NSString *c = ChosenSystemFolder(), *n;
     if (!c || !SystemFile(c)) { NSArray *a = SystemFolders(); c = [a count] ? [a objectAtIndex:0] : nil; }
     if (!c || !(n = SystemLanguage(c)) || [[NSFileManager defaultManager] fileExistsAtPath:[classicStartup stringByAppendingFormat:@"/Contents/Resources/%@.lproj/SystemFiles", n]]) return nil;
-    for (i = 0; i < sizeof l / sizeof *l; i++) if ([n isEqualToString:l[i].lproj]) return l[i].name;
-    return n;
+    return LanguageName(c);
 }
 BOOL MacOS9Installed(void)
 {

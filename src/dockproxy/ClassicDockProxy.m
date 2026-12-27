@@ -56,6 +56,15 @@ static SInt16 IconResID(void)   /* desk accessories use negative resource IDs */
     }
     return rid != 0x10000 ? (SInt16)rid : 128;
 }
+/* the System Resources file; French, Norwegian and Finnish have another name for it, so go by its type */
+static BOOL SystemResources(NSString *folder, FSRef *r)
+{
+    NSEnumerator *e = [[[NSFileManager defaultManager] directoryContentsAtPath:folder] objectEnumerator]; NSString *n; FSCatalogInfo ci;
+    while ((n = [e nextObject]))
+        if (!FSPathMakeRef((const UInt8 *)[[folder stringByAppendingPathComponent:n] fileSystemRepresentation], r, NULL) && !FSGetCatalogInfo(r, kFSCatInfoFinderInfo | kFSCatInfoNodeFlags, &ci, NULL, NULL, NULL)
+            && !(ci.nodeFlags & kFSNodeIsDirectoryMask) && ((FileInfo *)ci.finderInfo)->fileType == 'zsyr') return YES;
+    return NO;
+}
 static NSImage *ClassicIcon(NSString *path)
 {
     FSRef ref; ResFileRefNum rf; SInt16 rid, saved = CurResFile(); Handle mono, col8, col4; NSBitmapImageRep *rep; NSImage *img = nil; int x, y;
@@ -64,7 +73,7 @@ static NSImage *ClassicIcon(NSString *path)
     if ((rf = FSOpenResFile(&ref, fsRdPerm)) == -1) return nil;
     if ([[path lastPathComponent] isEqualToString:@"Finder"]) {   /* its first icon is a printer's; the real one is in System Resources */
         FSRef sr; ResFileRefNum r2 = -1; Handle h;
-        if (!FSPathMakeRef((const UInt8 *)[[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"System Resources"] fileSystemRepresentation], &sr, NULL)
+        if (SystemResources([path stringByDeletingLastPathComponent], &sr)
             && (r2 = FSOpenResFile(&sr, fsRdPerm)) != -1) {
             UseResFile(r2);
             if ((h = Get1Resource('icns', -3828))) img = [[[NSImage alloc] initWithData:[NSData dataWithBytes:*h length:GetHandleSize(h)]] autorelease];

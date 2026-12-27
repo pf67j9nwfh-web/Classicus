@@ -5,15 +5,15 @@
 @interface SetupPage : NSView { } @end
 @interface SetupController : NSObject {
     NSWindow *window; SetupBackground *back; NSView *page; SetupCard *zone; NSButton *nextButton, *backButton; NSProgressIndicator *bar; NSTextField *phase;
-    int cur, stopTicks; CFAbsoluteTime doneAt; BOOL busy, finished, wantPaper, wantDisk, askedRosetta; NSButton *paperBox; NSPopUpButton *popup;
-    NSString *tigerPath, *tigerKind, *tigerName, *tigerIcon, *langPath, *langName, *appPath, *os9Path, *os9Kind, *failure;
+    int cur, stopTicks; CFAbsoluteTime doneAt; BOOL busy, scanning, finished, wantPaper, wantDisk, askedRosetta; NSButton *paperBox; NSPopUpButton *popup;
+    NSString *tigerPath, *tigerKind, *tigerName, *tigerIcon, *langPath, *langName, *appPath, *os9Path, *os9Kind, *failure; NSArray *packages; NSPopUpButton *sites;
     NSMutableArray *images, *found, *queue; NSMutableString *log, *partial; NSFileHandle *out;
 }
 + (SetupController *)shared;
 - (void)show;
 - (BOOL)isOpen;  - (BOOL)mayQuit;
 - (void)go:(int)n; - (void)pageWelcome; - (void)pageTiger; - (void)pageMacOS9; - (void)pageInstall; - (void)pageDone;
-- (void)tigerState; - (void)os9State; - (void)choose:(NSString *)p; - (void)examine:(NSString *)p image:(NSString *)img; - (void)keep; - (void)scan;
+- (void)tigerState; - (void)os9State; - (NSString *)os9Place; - (void)examineMacOS9:(NSString *)p shown:(NSString *)shown; - (void)choose:(NSString *)p; - (void)examine:(NSString *)p image:(NSString *)img; - (void)keep; - (void)scan;
 - (void)takeTiger:(NSString *)p kind:(NSString *)k name:(NSString *)n icon:(NSString *)i; - (void)takeMacOS9:(NSString *)k;
 - (void)nextInQueue; - (void)found:(NSString *)p kind:(NSString *)k; - (void)takeLanguages:(NSString *)p name:(NSString *)n;
 - (BOOL)good:(NSString *)k; - (void)os9Button; - (void)os9:(NSString *)k shown:(NSString *)shown; - (void)install; - (void)finish:(BOOL)start; - (void)cleanUp;

@@ -133,9 +133,9 @@ if [ "$3" != - ]; then
     for i in "/System Folder" "/Applications (Mac OS 9)"; do [ -e "$i" ] && fail "The startup disk already has \"`basename \"$i\"`\"."; done
     V=`mktemp -d "/Classicus Setup.XXXXXX"` || fail "There is no room on the startup disk."; X="$V"
   else
-  [ -e "$IMG" ] && { i=2; while [ -e "$S/Mac OS 9 $i.sparseimage" ]; do i=$((i + 1)); done; IMG="$S/Mac OS 9 $i.sparseimage"; }
+  VN="Mac OS 9"; [ -e "$IMG" ] && { i=2; while [ -e "$S/Mac OS 9 $i.sparseimage" ]; do i=$((i + 1)); done; IMG="$S/Mac OS 9 $i.sparseimage"; VN="Mac OS 9 $i"; }
   echo "SAY Making a disk image for Mac OS 9"
-  hdiutil create -quiet -type SPARSE -size 4g -fs HFS+ -volname "Mac OS 9" "$IMG" || fail "Couldn't make the disk image for Mac OS 9."
+  hdiutil create -quiet -type SPARSE -size 4g -fs HFS+ -volname "$VN" "$IMG" || fail "Couldn't make the disk image for Mac OS 9."
   V=`hdiutil attach -noverify "$IMG" | sed -n 's,.*\(/Volumes/.*\),\1,p' | tail -1`; [ -d "$V" ] || fail "The disk image for Mac OS 9 doesn't open."
   fi
   P0=$((P0 + 3)); echo "PROGRESS $P0"; echo "SAY Installing Mac OS 9"

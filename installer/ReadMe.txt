@@ -12,7 +12,7 @@ Classicus contains no Apple software. You need
 - Mac OS X 10.4 Tiger for PowerPC Macs: its installation DVD or CDs (or disc images of them), another partition or disk with
   Mac OS X Tiger installed on it, or another PowerPC Mac that already runs Mac OS X Tiger to export its files from (see Tiger Export Kit
   in Extras). Intel versions of Mac OS X Tiger will not contain these files.
-- Mac OS 9.1 or later, in any language: an installer package, or a System Folder. If it isn't in English, use the Mac OS X
+- Mac OS 9.1 or later, in any language: an installer package, a disc (or its image) with one or several, or a System Folder. If it isn't in English, use the Mac OS X
   Tiger installation DVD, or both Disc 1 and Disc 2 of the CDs (in any language). Disc 2 contains the Classic files for non-English
   languages. A disk with Mac OS X Tiger installed on it only has the languages that were already installed there.
 - on Snow Leopard also Rosetta. If it isn't installed yet, Setup has Mac OS X ask for it. Install Rosetta in Extras does the same.

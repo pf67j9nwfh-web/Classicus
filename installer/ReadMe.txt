@@ -5,8 +5,8 @@ Runs Mac OS 9 applications under Mac OS X using Classic Environment on Mac OS X 
 PowerPC.
 
 - PowerPC Macs with Mac OS X 10.5 Leopard. With 10.4 Tiger, which has Classic, it adds additional functionality (see below)
-- Intel Macs with Mac OS X 10.4 Tiger, 10.5 Leopard or 10.6 Snow Leopard, with a 64-bit processor
-  (Core 2 Duo, Xeon or later; the Core Solo and Core Duo are not supported)
+- Intel Macs with Mac OS X 10.4 Tiger, 10.5 Leopard or 10.6 Snow Leopard, also the first ones with a Core Solo or
+  Core Duo processor
 
 Classicus contains no Apple software. You need
 - Mac OS X 10.4 Tiger for PowerPC Macs: its installation DVD or CDs (or disc images of them), another partition or disk with
@@ -44,12 +44,12 @@ Use
 - "Classicus Paper" is a printer that makes PDF files. Add it in Setup, or in the Classic pane on Intel Macs and on PowerPC
   Macs with Tiger.
 - Open Classicus while Classic is running to stop it, to choose the number of colours that Mac OS 9 sees, to always open a kind of
-  document with a Mac OS 9 application, or to come back to Setup.
+  document with a Mac OS 9 application, to give the disk image with Mac OS 9 more room (Intel), or to come back to Setup.
 
 3D Tests
 Three small Mac OS 9 applications in Extras show whether 3D uses the graphics card. Start Classic, then double-click one:
 - GL 3D: a turning ring in OpenGL. Its window's title has the name of the graphics card and the frames per second.
-- GL Full: the same full screen at 640 x 480 for about half a minute; the frame rates come in a window afterwards.
+- GL Full: the same full screen at 640 x 480 (800 x 600 on virtual Macs) for about half a minute; the frame rates come in a window afterwards.
 - RAVE: a turning shape in QuickDraw 3D RAVE.
 They have no menus: the close box or Command-Q quits.
 

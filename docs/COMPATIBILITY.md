@@ -1,6 +1,6 @@
 # Classicus compatibility
 
-Classicus 1.1.2, with Mac OS 9.2.2.
+Classicus 1.2, with Mac OS 9.2.2.
 
 | Mac | Mac OS X | |
 |---|---|---|
@@ -8,6 +8,7 @@ Classicus 1.1.2, with Mac OS 9.2.2.
 | PowerBook G4 | 10.4.11 | [PowerPC Macs with Tiger](#powerpc-macs-with-tiger) |
 | MacBook Pro (Core 2 Duo, 2.6 GHz) | 10.6.8 | [Intel Macs](#intel-macs) |
 | MacBook (2007, Core 2 Duo, 2.16 GHz) | 10.5.8 | Classic, SimpleText, Calculator, Stickies, the Mac OS 9 Finder and the RAVE 3D test |
+| Mac mini (2006, Core Duo, 1.83 GHz, 2 GB, Intel GMA 950) | 10.6.8 | [The first Intel Macs](#the-first-intel-macs-core-solo-and-core-duo) |
 | Virtual Intel Macs | 10.4.11 and 10.5.8 | [Intel Macs](#intel-macs), shorter tests |
 
 ## PowerPC Macs
@@ -80,7 +81,7 @@ Everything here was tried on the MacBook Pro with 10.6.8, on two displays. The l
 | Software | Result | Notes |
 |---|---|---|
 | Classicus Setup | Works | Tiger from a mounted disc or its .iso, Mac OS 9 from the .pkg, the printer Classicus Paper; removing everything again. From the disk image, Setup puts Classicus into the Applications folder and replaces an older one. |
-| Installing Rosetta from Setup | Not tested with Rosetta missing | Setup notices when Rosetta is missing and opens a PowerPC application, so that Mac OS X offers to install it. That was tried with a Mac that has Rosetta, pretending it didn't. Whether Apple still delivers Rosetta this way isn't known. |
+| Installing Rosetta from Setup | Works | On a Mac mini without Rosetta: Setup noticed, Mac OS X offered to install it, got it from Apple (in December 2026), and Setup went on by itself. |
 | Mac OS 9 boot | Works | 25-35 s, with the 10.4 startup window; its question about updating the System Folder, the warning before starting, and Extensions Manager in the window. |
 | Start at login | Works | On 10.4.11 with real restarts: the disk image with Mac OS 9 opens by itself, then Classic starts. With only the Classic menu on, the image opens and Classic doesn't start. On 10.6.8 tested by starting Classicus's login agent again. |
 | SimpleText | Works | Typing, menus, clipboard both ways, printing. |
@@ -102,6 +103,7 @@ Everything here was tried on the MacBook Pro with 10.6.8, on two displays. The l
 | AppleScript in Mac OS 9 | Works | Script Editor, also `tell application "Finder"`, with the Mac OS 9 Finder on or off. |
 | Disks mounted while Classic runs | Works | Appear in Mac OS 9 and leave it when ejected. |
 | Dock icons for Mac OS 9 applications, Stop | Work | |
+| Larger disk image for Mac OS 9 | Works | From 4 to 8 and 16 GB on 10.4.11 and 10.6.8, and on 10.5.8 by a copy: every file was the same afterwards. |
 | 3D acceleration | Works | OpenGL (AGL) and QuickDraw 3D RAVE on the graphics card, in a window, across two displays and full screen at 640 × 480, with small test programs: 180 to 630 frames per second on a GeForce 8600M GT. The game Nanosaur plays full screen, see below. |
 | Force Quit | Works, with a risk | Ends only that Mac OS 9 application; the resolution goes back. After about one in ten in a stress test, Mac OS 9 opened no other application any more; Classicus then offers to restart Classic. Also when another application is in front, where 10.4 hangs. An application that is just transferring something over the network can take Mac OS 9's Finder or all of Classic with it, as on 10.4. |
 | Several displays | Works | Two displays: windows on either and across both, dragging from one to the other with the outline on both. |
@@ -116,6 +118,36 @@ Everything here was tried on the MacBook Pro with 10.6.8, on two displays. The l
 | Mac OS 9 applications in the Finder without the crossed circle; one Dock icon for each, none for Classic itself | Works | Works |
 | Printing on Classicus Paper | Works | Works |
 | Network (Internet Explorer 5) | Works | Works |
+
+### The first Intel Macs (Core Solo and Core Duo)
+
+These processors have no 64-bit mode, so Mac OS 9 runs in a second engine there, which is new in 1.2. Tried on the Mac mini with 10.6.8 (Core Duo). The virtual Macs
+with 10.4.11 and 10.5.8 ran the same engine for a short test: Classic started and SimpleText opened there. No Mac with a Core Solo was at hand.
+
+| | |
+|---|---|
+| Setup, with Rosetta from Apple, a Tiger DVD image and a Mac OS 9 package | Works, about three minutes |
+| Mac OS 9 boot, and SimpleText open | Works, 37-39 s together |
+| SimpleText, Graphing Calculator (3D graph), Internet Explorer 5 | Work |
+| Opening from the Finder, Dock icons, quitting all applications | Work |
+| 3D acceleration | Works: OpenGL 187 frames per second drawn point by point and 567 from a list, RAVE 521; full screen at 640 × 480 351 and 473 |
+| Processor time with SimpleText open and nothing to do | about 4 % of one core for Mac OS 9 and 3 % for Classic |
+
+A program that writes to certain wrong addresses can stop Classic there, where otherwise only the program would end: a 32-bit process has to share its
+address space with Mac OS 9.
+
+## Full-screen 3D
+
+**GL Full** from the disk image's Extras, 640 × 480 (800 × 600 on the virtual Macs, whose displays have nothing smaller), in frames per second. The screen has its own resolution again afterwards.
+Before 1.2, OpenGL programs that don't ask for a certain refresh rate couldn't go full screen on displays that tell theirs, as most external ones do: Apple's Classic didn't find a mode for them.
+
+| Mac | Drawn point by point | From a list |
+|---|---|---|
+| PowerBook G4, 10.5.8, Radeon 9700 | 651 | 1993 |
+| PowerBook G4, 10.4.11, Radeon 9700, external display | 2107 | 2448 |
+| MacBook Pro, 10.6.8, GeForce 8600M GT | 306 | 1129 |
+| Mac mini, 10.6.8, GMA 950, external display | 351 | 473 |
+| Virtual Macs, 10.4.11 and 10.5.8 | 22 and 12 | 20 and 14 |
 
 ## Tests on all four systems
 

@@ -12,12 +12,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <crt_externs.h>
+#include <mach-o/dyld.h>
 #include <sys/ucontext.h>
 extern void ppc_run_fast(ppc *, u64);
+#ifdef __i386__         /* the engine for 32-bit processors: see room() */
+#define MEM_AT 0x22000000u
+#ifndef __DARWIN_UNIX03
+#define __DARWIN_UNIX03 0
+#endif
+#if __DARWIN_UNIX03
+#define STATE __ss
+#define FAULT(u) ((ucontext_t *)u)->uc_mcontext->__es.__faultvaddr
+#define REG(r) __##r
+#else
+#define STATE ss
+#define FAULT(u) ((ucontext_t *)u)->uc_mcontext->es.faultvaddr
+#define REG(r) r
+#endif
+#endif
 typedef struct cx {     /* one processor and the PowerPC thread it belongs to */
     ppc c; u32 ctl; int slot; semaphore_t semE, semP; sigjmp_buf jb; volatile int in_guest; u32 fault_ea, last_ea, last_gen; int same;
     int nomachsc; u32 vTrap, vSC, vInt, vPend, bda, bttd, twi; u64 ncalls, nswitch, nexc, nnotify; pthread_t th;
@@ -51,17 +68,17 @@ static int map_page(u32 ga)
     mach_vm_address_t a = pa, t; mach_vm_size_t n; vm_region_basic_info_data_64_t in; mach_msg_type_number_t k = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o; kern_return_t e; vm_prot_t cur, max;
     if (mach_vm_region(ptask, &a, &n, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&in, &k, &o) || a > pa || !in.protection) return 0;
     w = pa & ~0x3ffffffu; if (a < w) { n -= w - a; a = w; } if (a + n > (u64)w + 0x4000000) n = (u64)w + 0x4000000 - a;
-    t = (mach_vm_address_t)(mem + (u32)(a - pa + ga));
+    t = (mach_vm_address_t)(uintptr_t)(mem + (u32)(a - pa + ga));
     e = map_over(t, n, ptask, a, &cur, &max);
     if (e) { LOG("can't map %x+%x: %s\n", (u32)a, (u32)n, mach_error_string(e)); return 0; }
     if (!(cur & VM_PROT_WRITE)) mach_vm_protect(mach_task_self(), t, n, 0, VM_PROT_READ | (max & VM_PROT_WRITE));     /* Rosetta protects the pages it has translated */
     if (pa != CTL_ADDR) {
         u32 p = a >> 12, q = (u32)((a + n - 1) >> 12), r; u8 *b = mem + CTL_NOW;
         for (r = p >> 8; r <= q >> 8; r++) mem[CTL_MAPPED + r] = 1;
-        if (pa == ga) while (p <= q) { if (!(p & 7) && !b[p >> 3]) { p += 8; continue; } if (b[p >> 3] >> (p & 7) & 1) mach_vm_protect(mach_task_self(), (mach_vm_address_t)mem + ((u64)p << 12), 4096, 0, VM_PROT_READ); p++; }
+        if (pa == ga) while (p <= q) { if (!(p & 7) && !b[p >> 3]) { p += 8; continue; } if (b[p >> 3] >> (p & 7) & 1) mach_vm_protect(mach_task_self(), (mach_vm_address_t)(uintptr_t)mem + ((u64)p << 12), 4096, 0, VM_PROT_READ); p++; }
     }
     if (logl > 2) { mach_vm_address_t q = t; mach_vm_size_t z; vm_region_basic_info_data_64_t j; mach_msg_type_number_t kk = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t oo; kern_return_t r = mach_vm_region(mach_task_self(), &q, &z, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&j, &kk, &oo);
-        char buf[8]; mach_vm_size_t got = 0; kern_return_t r2 = mach_vm_read_overwrite(mach_task_self(), t, 8, (mach_vm_address_t)buf, &got), r3 = mach_vm_read_overwrite(ptask, a, 8, (mach_vm_address_t)buf, &got);
+        char buf[8]; mach_vm_size_t got = 0; kern_return_t r2 = mach_vm_read_overwrite(mach_task_self(), t, 8, (mach_vm_address_t)(uintptr_t)buf, &got), r3 = mach_vm_read_overwrite(ptask, a, 8, (mach_vm_address_t)(uintptr_t)buf, &got);
         LOG("here: %x: %llx+%llx prot %x/%x shared %x reserved %x; want %llx; read %x, there %x (region prot %x/%x, shared %x)\n", r, q, z, j.protection, j.max_protection, j.shared, j.reserved, t, r2, r3, in.protection, in.max_protection, in.shared); }
     if (logl) LOG("mapped %08x+%x (for %08x, prot %x/%x)\n", (u32)a, (u32)n, ga, cur, max);
     return 1;
@@ -86,7 +103,7 @@ static void *forgetter(void *v)     /* the PowerPC process has changed some of i
     if (mach_port_extract_right(ptask, CTR(C_SEMV), MACH_MSG_TYPE_COPY_SEND, &sv, &acq) || mach_port_extract_right(ptask, CTR(C_SEMW), MACH_MSG_TYPE_COPY_SEND, &sw, &acq)) { LOG("no memory semaphores\n"); exit(1); }
     for (;;) {
         u32 a, n; mach_vm_address_t t; kern_return_t e; if (semaphore_wait(sv)) continue; if (CTR(C_VOP) == 1) { picture_diff(x); semaphore_signal(sw); continue; }
-        a = CTR(C_VA); n = CTR(C_VN); t = (mach_vm_address_t)mem + a; if (logl > 1) LOG("forget %08x+%x\n", a, n);
+        a = CTR(C_VA); n = CTR(C_VN); t = (mach_vm_address_t)(uintptr_t)mem + a; if (logl > 1) LOG("forget %08x+%x\n", a, n);
         pthread_mutex_lock(&maplock); mapgen++;
         if ((e = map_over(t, n, 0, 0, 0, 0))) LOG("can't forget %x+%x: %s\n", a, n, mach_error_string(e));
         pthread_mutex_unlock(&maplock); jit_invalidate(a, n); semaphore_signal(sw);
@@ -95,22 +112,37 @@ static void *forgetter(void *v)     /* the PowerPC process has changed some of i
 }
 static void on_fault(int s, siginfo_t *si, void *u)
 {
+#ifdef __i386__
+    u32 a = FAULT(u) - MEM_AT; cx *x = pthread_getspecific(key); int ok;
+    if (!x) { LOG("engine bug: signal %d at %08x, instruction %08x\n", s, (u32)FAULT(u), (u32)((ucontext_t *)u)->uc_mcontext->STATE.REG(eip)); _exit(9); }
+#else
     u64 a = (darwin() >= 10 ? (u64)si->si_addr : ((ucontext_t *)u)->uc_mcontext->__es.__faultvaddr) - (u64)mem; cx *x = pthread_getspecific(key); int ok;
     if (a >> 32 || !x) { LOG("engine bug: signal %d at %p, guest pc %08x\n", s, si->si_addr, x ? x->c.pc : 0); _exit(9); }
+#endif
     /* the same page again and again: mapping it doesn't help, the access isn't allowed. Not if memory has changed since: each new
        application may touch its memory first in the same place. */
     if ((u32)a >> 12 == x->last_ea >> 12 && x->last_gen == mapgen) x->same++; else x->same = 0; x->last_ea = a; x->last_gen = mapgen;
     if (x->same < 3) { pthread_mutex_lock(&maplock); ok = map_page(a & ~0xfffu); pthread_mutex_unlock(&maplock); if (ok) return; }
     if (!x->in_guest) { LOG("fault at %08x outside the guest\n", (u32)a); _exit(9); }
+#ifdef __i386__
+    { u32 g[3]; g[0] = ((ucontext_t *)u)->uc_mcontext->STATE.REG(ebx); g[1] = ((ucontext_t *)u)->uc_mcontext->STATE.REG(esi); g[2] = ((ucontext_t *)u)->uc_mcontext->STATE.REG(edi); jit_fault32(&x->c, ((ucontext_t *)u)->uc_mcontext->STATE.REG(eip), g); }
+#else
     { x86_thread_state64_t *r = &((ucontext_t *)u)->uc_mcontext->__ss; u64 g[16] = { r->__rax, r->__rcx, r->__rdx, r->__rbx, r->__rsp, r->__rbp, r->__rsi, r->__rdi, r->__r8, r->__r9, r->__r10, r->__r11, r->__r12, r->__r13, r->__r14, r->__r15 }; jit_fault(&x->c, r->__rip, g); }
+#endif
     x->fault_ea = a; x->same = 0; siglongjmp(x->jb, 1);
 }
 
 static void sem_post_wait(cx *x, int req)
 {
+#ifdef __i386__
+    static int one; if (!one) { size_t n = sizeof one; if (sysctlbyname("hw.activecpu", &one, &n, 0, 0) || one < 1) one = 1; if (one > 1) one = 2; }      /* a Core Solo: the other side can't answer while this one waits */
+    #define SPIN_FROM (one == 1 ? 20000 : x->waits ? 19000 : 0)
+#else
+#define SPIN_FROM (x->waits ? 19000 : 0)
+#endif
     int i; CTW(C_REQ, req); __sync_synchronize(); CTW(C_STATE, 1); __sync_synchronize();
     if (CT(C_WAITP)) semaphore_signal(x->semP);
-    for (i = x->waits ? 19000 : 0; i < 20000; i++) { if (CTR(C_STATE) == 2) goto got; __asm__ volatile("pause"); }
+    for (i = SPIN_FROM; i < 20000; i++) { if (CTR(C_STATE) == 2) goto got; __asm__ volatile("pause"); }
     CTW(C_WAITE, 1); __sync_synchronize();
     while (CTR(C_STATE) != 2) { mach_timespec_t t = { 0, 100000000 }; semaphore_timedwait(x->semE, t); if (CTR(C_STATE) == 3) { LOG("processor %d ends\n", x->slot); cxs[x->slot] = 0; pthread_exit(0); } }
     CTW(C_WAITE, 0);
@@ -265,8 +297,9 @@ static void where(void)
 static void run(cx *x)
 {
     ppc *c = &x->c;
+    /* once is enough, and saves a system call each time */
+    if (sigsetjmp(x->jb, 1)) { x->in_guest = 0; jit_sync(c); exception(x, 1, mem[CTL_NOW + (x->fault_ea >> 15)] >> (x->fault_ea >> 12 & 7) & 1 ? 2 : 1, x->fault_ea, 3); }
     for (;;) {
-        if (sigsetjmp(x->jb, 1)) { x->in_guest = 0; jit_sync(c); exception(x, 1, mem[CTL_NOW + (x->fault_ea >> 15)] >> (x->fault_ea >> 12 & 7) & 1 ? 2 : 1, x->fault_ea, 3); }
         x->in_guest = 1; ppc_run_fast(c, 100000000); x->in_guest = 0;
         switch (c->ex) {
         case EX_STOP: case EX_ICBI: case EX_POLL: break;
@@ -326,11 +359,62 @@ static void *processor(void *a)
     return 0;
 }
 
+#ifdef __i386__
+/* A 32-bit process has 4 GB for itself and for the PowerPC's 4 GB. That works because neither uses all of it: everything that Mac OS 9
+   uses is at address + MEM_AT here (counted round the end), and falls between the places that belong to this process:
+       PowerPC 00000000-6ddfffff  here 22000000-8fdfffff    Mac OS 9's memory, TruBlueEnvironment, Classicus
+               6e000000-9defffff       90000000-bfefffff    Mac OS X's libraries, with strings that Mac OS 9 gets to see (OpenGL's names)
+               9e000000-ddbfffff       c0000000-ffbfffff    the libraries' data, stacks
+               f0000000-ffffffff       12000000-21ffffff    pictures, the ROM
+   This program, its memory and the translated code are below 12000000 (the PowerPC's e0000000, where there is nothing), dyld is at 8fe00000
+   (6de00000: nothing) and the stack of the first thread below c0000000: of its 8 MB only the last one is left (9df00000).
+   Mac OS X's shared libraries would be at 90000000-afffffff, so the program starts itself again without them there (alone).
+   Memory that belongs to nobody yet is taken here, so that nothing of this process gets there. */
+static void alone(char **argv)
+{
+    char p[1024]; uint32_t n = sizeof p; if (getenv("CLASSICUS_ALONE")) { unsetenv("CLASSICUS_ALONE"); unsetenv("DYLD_SHARED_REGION"); return; }
+    if (_NSGetExecutablePath(p, &n)) return; setenv("CLASSICUS_ALONE", "1", 1); setenv("DYLD_SHARED_REGION", "avoid", 1); execv(p, argv); unsetenv("CLASSICUS_ALONE"); unsetenv("DYLD_SHARED_REGION");
+}
+static void room(void)
+{
+    static const u32 r[][2] = { { 0x12000000, 0x8fe00000 }, { 0x90000000, 0xbff00000 }, { 0xc0000000, 0xffc00000 } }; int i; vm_prot_t c, m;
+    map_over(0xbc000000, 0x3f00000, 0, 0, &c, &m);     /* the first thread needs little stack */
+    if ((u32)&mach_msg < 0x90000000u) { kern_return_t e = map_over(0x90000000, 0x20000000, 0, 0, &c, &m); if (e) LOG("the shared libraries stay: %s\n", mach_error_string(e)); }     /* theirs, which nothing uses now */
+    else LOG("with the shared libraries\n");
+    for (i = 0; i < 3; i++) { u32 a = r[i][0], n;
+        for (; a < r[i][1]; a += n) { mach_vm_address_t t = a, q = a; mach_vm_size_t z; vm_region_basic_info_data_64_t in; mach_msg_type_number_t k = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o; kern_return_t e;
+            if (mach_vm_region(mach_task_self(), &q, &z, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&in, &k, &o)) q = r[i][1];
+            if (q <= a) { n = (u32)(q + z - a); if (in.protection) LOG("%08x+%x is in use here\n", a, n); continue; }
+            n = (q < r[i][1] ? (u32)q : r[i][1]) - a;
+            if ((e = mach_vm_map(mach_task_self(), &t, n, 0, VM_FLAGS_FIXED, 0, 0, FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE))) LOG("can't reserve %08x+%x: %s\n", a, n, mach_error_string(e)); } }
+}
+void thread(void *(*fn)(void *), void *arg)       /* with its stack below 12000000: Mac OS X would put it at b0000000 */
+{
+    pthread_t th; pthread_attr_t at; mach_vm_address_t a = 0; if (mach_vm_allocate(mach_task_self(), &a, 0x80000, VM_FLAGS_ANYWHERE)) { LOG("no room for a thread\n"); exit(1); }
+    pthread_attr_init(&at); pthread_attr_setstack(&at, (void *)(u32)a, 0x80000); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); if (pthread_create(&th, &at, fn, arg)) { LOG("no thread\n"); exit(1); }
+}
+/* On 10.4 and 10.5 in a virtual machine, the first use of a page can stay in the kernel for ever, without the signal that maps it: seen with
+   MEM_AT 21000000 and 21800000 at the PowerPC's address 0, not with multiples of 32 MB. Another signal mostly gets it going, so whoever is at
+   the same instruction a second later gets one. */
+static void nudged(int s) { }
+static void nudge(void)
+{
+    static u32 was[CTL_SLOTS]; int i;
+    for (i = 0; i < CTL_SLOTS; i++) { cx *x = cxs[i]; i386_thread_state_t t; mach_msg_type_number_t n = i386_THREAD_STATE_COUNT; u32 pc = 0;
+        if (x && !thread_get_state(pthread_mach_thread_np(x->th), i386_THREAD_STATE, (thread_state_t)&t, &n)) { pc = t.REG(eip); if (pc == was[i]) pthread_kill(x->th, SIGUSR2); }
+        was[i] = pc; }
+}
+#define pthread_create(t, at, fn, arg) thread(fn, arg)
+#define pthread_detach(t)
+#endif
 struct msg { mach_msg_header_t h; mach_msg_body_t b; mach_msg_port_descriptor_t d; char trailer[64]; };
 int main(int argc, char **argv)
 {
-    char name[64]; mach_port_t bp, sp; kern_return_t e; struct msg m; mach_vm_address_t a; mach_msg_type_name_t acq; struct sigaction sa; int i; pthread_t th;
+    char name[64]; mach_port_t bp, sp; kern_return_t e; struct msg m; mach_vm_address_t a; mach_msg_type_name_t acq; struct sigaction sa; int i; pthread_t th; (void)th;
     if (argc < 2) return 2;
+#ifdef __i386__
+    alone(argv); room();
+#endif
     { const char *v = setting("CLASSICUS_CODE_MB"); if (v) setenv("CLASSICUS_CODE_MB", v, 1); }
     setvbuf(stderr, 0, _IOLBF, 0); if (getenv("CLASSICUS_ENGINE_LOG")) logl = atoi(getenv("CLASSICUS_ENGINE_LOG"));
     snprintf(name, sizeof name, "net.classicus.engine.%d", getpid()); task_get_bootstrap_port(mach_task_self(), &bp);
@@ -345,8 +429,12 @@ int main(int argc, char **argv)
         if (waitpid(child, &i, WNOHANG) == child) { LOG("TruBlueEnvironment ended before Mac OS 9 started (status %x)\n", i); return 1; }
     }
     ptask = m.d.name; a = 0;
+#ifdef __i386__
+    mem = (u8 *)MEM_AT;
+#else
     if ((e = mach_vm_allocate(mach_task_self(), &a, 0x100010000ull, VM_FLAGS_ANYWHERE))) { LOG("no room: %x\n", e); return 1; }
     mach_vm_protect(mach_task_self(), a, 0x100010000ull, 0, 0); mem = (u8 *)a;
+#endif
     pthread_key_create(&key, 0); ppc_timebase = timebase; ppc_is_host = is_host;
     memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0);
     if (!map_page(CTL_ADDR)) return 1;
@@ -354,7 +442,13 @@ int main(int argc, char **argv)
       if (setting("CLASSICUS_WATCH")) pthread_create(&th, 0, watch, 0);
       pthread_create(&th, 0, forgetter, 0); pthread_create(&th, 0, processor, 0);
       signal(SIGINFO, ask);
+#ifdef __i386__
+      signal(SIGUSR2, nudged);
+#endif
       for (;;) { mach_timespec_t t = { 1, 0 }; e = semaphore_timedwait(semM, t); if (asked) where();
+#ifdef __i386__
+          if (e) nudge();
+#endif
           if (!e && CTR(C_NEW)) { long n = CTR(C_NEW); CTW(C_NEW, 0); pthread_create(&th, 0, processor, (void *)n); pthread_detach(th); }
           if (waitpid(child, &i, WNOHANG) == child) { LOG("TruBlueEnvironment ended (status %x)\n", i); exit(0); } } }
 }

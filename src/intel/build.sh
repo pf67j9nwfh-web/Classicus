@@ -8,7 +8,11 @@ PPC="gcc-4.0 -w -arch ppc $S4"
 quiet() { grep -v "ld: warning: object file compiled with -mlong-branch" || true; }
 rm -rf build/intel; mkdir -p "$A/Contents/MacOS" "$R"
 echo "== engine"
-gcc-4.2 -arch x86_64 -mmacosx-version-min=10.4 -isysroot /Developer/SDKs/MacOSX10.5.sdk -std=gnu99 -O2 -Wall -Wno-unused-value -Wno-deprecated-declarations -DHAVE_JIT -o "$R/engine" $I/engine.c $I/interp.c $I/jit.c $I/vec.c $I/net.c -mssse3
+E="gcc-4.2 -mmacosx-version-min=10.4 -isysroot /Developer/SDKs/MacOSX10.5.sdk -std=gnu99 -O2 -Wall -Wno-unused-value -Wno-deprecated-declarations -DHAVE_JIT"
+# two engines in one file, of which Mac OS X takes the one for the processor: 64-bit, and 32-bit for the Core Solo and Core Duo
+$E -arch x86_64 -o build/intel/e64 $I/engine.c $I/interp.c $I/jit.c $I/vec.c $I/net.c -mssse3
+$E -arch i386 -o build/intel/e32 $I/engine.c $I/interp.c $I/jit32.c $I/vec.c $I/net.c -msse3 -mfpmath=sse -fno-strict-aliasing
+lipo -create -output "$R/engine" build/intel/e64 build/intel/e32; rm build/intel/e64 build/intel/e32
 echo "== PowerPC parts"
 $PPC -O1 -std=gnu99 -dynamiclib -o "$R/rhost.dylib" $I/rhost.c $I/desktop.c -framework CoreServices -framework IOKit -Wl,-seg1addr,0x5d000000 2>&1 | quiet
 $PPC -O1 -dynamiclib -o "$R/libclassicus_tbeshim.dylib" src/tbeshim/tbeshim.c -framework Carbon -framework ApplicationServices -framework IOKit -framework CoreAudio -framework OpenGL -Wl,-seg1addr,0x5c000000 2>&1 | quiet

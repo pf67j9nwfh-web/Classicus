@@ -36,7 +36,7 @@ Classicus ports over and patches the Classic Environment from Mac OS X Tiger on 
 |---|---|
 | PowerPC (G4, G5) | 10.5 Leopard |
 | PowerPC | 10.4 Tiger, which has Classic: Classicus [adds to it](#powerpc-macs-with-tiger) |
-| Intel, 64-bit (Core 2 Duo, Xeon or later) | 10.4 Tiger, 10.5 Leopard, 10.6 Snow Leopard |
+| Intel, 32-bit (Core Solo, Core Duo) and 64-bit (Core 2 Duo, Xeon or later) | 10.4 Tiger, 10.5 Leopard, 10.6 Snow Leopard |
 
 Classicus also adds enhancements for PowerPC Macs running Mac OS X Tiger.  The download package contains support for all five target OS platforms.
 
@@ -88,9 +88,8 @@ originals back. `defaults -currentHost write com.apple.Classic ClassicusColors -
 ## Requirements
 
 - One of the Macs in the table above. Tested: a PowerBook G4 and an iMac G5 with 10.5.8, a PowerBook G4 with 10.4.11, a MacBook Pro (Core 2 Duo) with 10.6.8, a white
-  MacBook of 2007 (Core 2 Duo) with 10.5.8, and virtual Intel Macs with 10.4.11 and 10.5.8. The first Intel Macs, with a Core Duo or Core Solo, can't run it. That is a
-  limit of Classicus, not of Classic or Mac OS X: its engine is a 64-bit program, which keeps the whole 4 GB address space of the PowerPC in its own memory,
-  makes x86-64 code, and uses SSSE3 for AltiVec. There is no 32-bit version, and it hasn't been tried on such a Mac.  This could be potentially addressed in the future but the viability of emulating it with acceptable performance is currently unknown.
+  MacBook of 2007 (Core 2 Duo) with 10.5.8, a Mac mini of 2006 (Core Duo, 1.83 GHz) with 10.6.8, and virtual Intel Macs with 10.4.11 and 10.5.8.
+  A Core Solo hasn't been tried: it has the same instructions as the Core Duo, but only one processor core for Mac OS 9 and Mac OS X together.
 - On Snow Leopard also Rosetta. If it isn't installed yet, Setup opens a small PowerPC application, and Mac OS X asks whether to install Rosetta. The same application, **Install Rosetta**, is in Extras on the disk image. Rosetta is also an optional install of the Snow Leopard disc. Tiger and Leopard have it by default.
 - Mac OS X 10.4 Tiger for PowerPC, any version: the install DVD or CDs, disc images of them, another partition or disk with Tiger, or a Mac that runs
   Tiger. Classicus takes `Classic Startup.app`, `SharedIP.kext`, `Classic.prefPane` and `Classic.menu` from it. These are the
@@ -101,11 +100,11 @@ originals back. `defaults -currentHost write com.apple.Classic ClassicusColors -
   language the disc is in. In the set of four CDs, Disc 1 has Classic in English and Disc 2 has the other languages: use both. A Mac OS 9 in another language, such as Polish or Russian, which Apple's Classic refuses, starts with the English files.
   If Classic says that it can't start with a Mac OS 9 in your language yet, open Setup and choose a Tiger DVD, or Disc 2 of the CDs: a disk with Tiger, or an export
   from it, has only the languages that were installed there. Tested with an original Mac OS 9.2.2 in each of the 15 languages, on Leopard on a PowerBook G4: Classic starts, and SimpleText opens.
-  With the Japanese one also its Finder, typing with Kotoeri, the clipboard and printing. Classicus's own windows are in English. Several copies of Mac OS 9 in different languages can be on one Mac, each in a System Folder of its own. Choose the one to use in System Preferences > Classic; Classic runs one at a time.
+  With the Japanese one also its Finder, typing with Kotoeri, the clipboard and printing. Classicus's own windows are in English. Several copies of Mac OS 9 in different languages can be on one Mac, each in a System Folder of its own (on an Intel Mac also each on a disk image of its own: `Mac OS 9`, `Mac OS 9 2` and so on). Choose the one to use in System Preferences > Classic; Classic runs one at a time.
 
 ## Install
 
-Open `Classicus 1.1.2.dmg`.
+Open `Classicus 1.2.dmg`.
 
 Open **Classicus** right on the disk image, or drag it to Applications and open it there. Both do the same, on Intel and on PowerPC Macs: opened on the
 disk image, Classicus Setup puts Classicus into Applications itself.
@@ -161,6 +160,8 @@ When Setup installs Mac OS 9 on an Intel Mac, you choose between
 
 - **a disk image of its own** (recommended): `Mac OS 9.sparseimage` in `~/Library/Application Support/Classicus`. It opens by itself when Classicus or Classic
   starts, so also after you log in if **Start Classic when you log in** or the Classic menu is on, and when you open a Mac OS 9 item. It grows as needed, and is easy to copy or throw away.
+  It has room for 4 GB. To make it larger, open Classicus while Classic runs and click **Mac OS 9 Disk Size…**. Classic stops for that and starts again. A disk image that Classicus
+  1.0 or 1.1 made on Leopard is copied to a larger one, and the old one goes to the Trash.
 - **directly on the startup disk**: the folders `System Folder` and `Applications (Mac OS 9)`, as on a Mac that came with Mac OS 9. This is offered when
   you may write there and there is no `System Folder` yet.
 
@@ -176,12 +177,12 @@ The disk image is built in two steps, because it has parts for both kinds of Mac
 
 ```sh
 installer/make_powerpc.sh       # on a PowerPC Mac with 10.5, Xcode 3 and the 10.4u SDK: build/PowerPC.tgz
-installer/make_release.sh       # on an Intel Mac with 10.6, Xcode 3 and its 10.4u and 10.5 SDKs, with PowerPC.tgz in build: build/Classicus 1.1.2.dmg
+installer/make_release.sh       # on an Intel Mac with 10.6, Xcode 3 and its 10.4u and 10.5 SDKs, with PowerPC.tgz in build: build/Classicus 1.2.dmg
 ```
 
 `src/intel/build.sh` builds just the application, without the parts for PowerPC Macs. `src/intel/tests` has test programs for its processor: `vtest` compares it with results
-recorded on a real PowerPC system, `btest` compares the translator with the interpreter on random programs, `vectest` compares AltiVec with results from a
-real G4, and `nettest` tries the network.
+recorded on a real PowerPC system, `btest` compares the translator with the interpreter on random programs, `smc` does the same with programs that change
+while they run, `vectest` compares AltiVec with results from a real G4, and `nettest` tries the network.
 
 ## Use
 
@@ -226,7 +227,7 @@ Classic itself (TruBlueEnvironment) is a PowerPC program, and Rosetta runs it, b
 
 | Piece | What it does |
 |---|---|
-| `engine` | A 64-bit Intel program that is an emulated PowerPC G4 for Mac OS 9. It translates PowerPC code to x86-64 as it goes (`jit.c`, AltiVec in `vec.c`), with an exact interpreter for the rest (`interp.c`). It shares the memory of TruBlueEnvironment and does what the PowerPC kernel does for Classic: system calls, traps, exceptions, interrupts, preemptive tasks. |
+| `engine` | An emulated PowerPC G4 for Mac OS 9. It translates PowerPC code to Intel code as it goes (AltiVec in `vec.c`), with an exact interpreter for the rest (`interp.c`). There are two of them in one file, and Mac OS X takes the one for the processor: a 64-bit one (`jit.c`), and since 1.2 a 32-bit one for the Core Solo and Core Duo (`jit32.c`). It shares the memory of TruBlueEnvironment and does what the PowerPC kernel does for Classic: system calls, traps, exceptions, interrupts, preemptive tasks. |
 | Network (`net.c`) | Part of the engine. Tiger's kernel extension for Classic's network is PowerPC only, so this turns Mac OS 9's network traffic into ordinary connections of Mac OS X. |
 | `rhost.dylib` | Loaded into TruBlueEnvironment. Hands Mac OS 9 to the engine and makes the calls to Mac OS X that Mac OS 9 asks for; stands in for the PowerPC hardware and kernel functions that aren't there. |
 | Desktop database (`desktop.c`) | Part of `rhost.dylib`. 10.6 no longer has the service that knows the icons, comments and applications of a Mac OS 9 disk, so Classicus keeps that itself. |
@@ -258,7 +259,7 @@ Classic itself (TruBlueEnvironment) is a PowerPC program, and Rosetta runs it, b
 - When the Mac OS 9 Finder is turned off while other Mac OS 9 applications are open, it is only hidden, and gone the next time Classic starts: Mac OS 9
   can't end it safely in between. Quitting it from the Dock while one of its alerts is open can stop Classic. Answer the alert first.
 - Classic uses some processor time while it is awake: with SimpleText open and nothing to do, about 10 % of one core on a 2.6 GHz
-  Core 2 Duo and 6 % on a PowerBook G4. Many games keep a whole processor busy all the time, as they did on real Macs. Classic goes
+  Core 2 Duo, 7 % on a 1.83 GHz Core Duo and 6 % on a PowerBook G4. Many games keep a whole processor busy all the time, as they did on real Macs. Classic goes
   to sleep when no Mac OS 9 application is open, after the time set in the Classic pane, and then uses next to none.
 - Force-quitting a Mac OS 9 application while it transfers something over the network can end the Mac OS 9 Finder or stop Classic, as on
   Tiger. Cancel the transfer first.

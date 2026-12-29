@@ -2,6 +2,9 @@
 # classicus-intel install <tiger|-> <os9|-> [paper|-] [disk|-] [<languages>|-] [<Classicus.app>|-] [<process>]     for Classicus Setup on an Intel Mac with Mac OS X 10.4 to 10.6
 # classicus-intel connect | remove                 put the Finder hook and the preference pane in place; take everything out
 # classicus-intel paper on|off                     the printer "Classicus Paper", which makes PDF files
+# classicus-intel image <System Folder>            is it on a disk image of Classicus? (exit status)
+# classicus-intel disk [<System Folder>]            the disk image with that System Folder: DISK <GB> <MB free> <name>
+# classicus-intel enlarge <GB> [<System Folder>]   gives it more room. Classic must not run
 #   <tiger> is a source for classicus-tiger, <languages> the disc of the Tiger CDs with Classic's other languages,
 #   <Classicus.app> is given when Setup runs from the disk image: it goes to the Applications folder; <process> is that Setup, <os9> is pkg:<package>, arc: or arcf:<archive> or folder:<System Folder to copy>
 #
@@ -81,6 +84,46 @@ E
   paper_off; return 1
 }
 trash() { [ -e "$1" ] || return 0; n=`basename "$1"`; [ -e "$HOME/.Trash/$n" ] && n="$n `date +%H.%M.%S`"; mv "$1" "$HOME/.Trash/$n"; }
+# the disk image of Mac OS 9 (IMG) that a System Folder is on, or without one the first; its volume (V), opened if it wasn't
+find_image() {
+  I=; v=; case "$1" in /Volumes/*) v="/Volumes/`echo "$1" | cut -d/ -f3`" ;; /*) return 1 ;; esac      # "/System Folder" is on no image
+  [ -z "$v" ] || I=`hdiutil info | awk -v s="$S/" -v v="$v" '/^image-path/{p=substr($0, index($0, ": ") + 2)} { i = index($0, "\t/Volumes/"); if (i && substr($0, i + 1) == v && index(p, s) == 1) print p }' | head -1`
+  [ -n "$I" ] || { [ -n "$v" ] && [ -e "$S/`basename "$v"`.sparseimage" ] && I="$S/`basename "$v"`.sparseimage"; }
+  [ -n "$I" ] || [ -n "$v" ] || for i in "$S"/Mac\ OS\ 9*.sparseimage; do [ -e "$i" ] && { I="$i"; break; }; done
+  [ -n "$I" ] && IMG="$I" && { [ "$2" = only ] || open_image "$IMG"; }
+}
+open_image() { V=`hdiutil attach -noverify $2 $3 "$1" | sed -n 's,.*\(/Volumes/.*\),\1,p' | tail -1`; [ -d "$V" ]; }
+close_image() { hdiutil detach "$1" >/dev/null 2>&1 || { sleep 3; hdiutil detach "$1" >/dev/null 2>&1; }; }
+room() { df -k "$V" | tail -1 | sed 's,.*[^0-9]\([0-9][0-9]*\)  *\([0-9][0-9]*\)  *\([0-9][0-9]*\)  *[0-9]*%.*,\1 \2 \3,'; }     # KB: all, used, free
+if [ "$1" = image ]; then find_image "$2" only; exit; fi
+if [ "$1" = disk ]; then find_image "$2" || exit 1; set -- `room`; echo "DISK $((($1 + 524288) / 1048576)) $(($3 / 1024)) `basename "$V"`"; exit 0; fi
+if [ "$1" = enlarge ]; then
+  GB=$2; N="$S/larger.sparseimage"; mkdir -p "$HOME/Library/Logs"; exec 2>>"$HOME/Library/Logs/Classicus Setup.log"; set -x
+  bad() { echo "ERROR $*"; exit 1; }
+  [ "$GB" -gt 0 ] || exit 2; tbe_running && bad "Classic is running. Stop it first, then try again."
+  find_image "$3" || bad "The disk image with Mac OS 9 doesn't open."
+  set -- `room`; [ $((GB * 1048576)) -gt $(($1 + 102400)) ] || bad "The disk is as large as that already."; was=$1; used=$2; name=`basename "$V"`
+  echo "SAY Enlarging the disk"; close_image "$V" || bad "The disk \"$name\" is in use. Close what uses it, then try again."
+  # Leopard can't do it with the disk images that Classicus 1.0 and 1.1 made there: everything goes to a new one
+  if [ $OSX != 10.5 ] || ! hdiutil imageinfo "$IMG" | grep -q "partition-scheme: GUID"; then
+    hdiutil resize -size ${GB}g "$IMG" >&2; open_image "$IMG" || bad "The disk image doesn't open any more. It is $IMG."
+    set -- `room`; [ $1 -gt $((was + 102400)) ] && { echo DONE; exit 0; }; close_image "$V" || bad "The disk \"$name\" is in use. Close what uses it, then try again."
+  fi
+  free=`df -k "$S" | tail -1 | awk '{print $4}'`; [ "$free" -gt $((used + 204800)) ] || { open_image "$IMG"; bad "There isn't enough room on the startup disk for a copy of Mac OS 9, which is needed for a moment: $((used / 1024 + 200)) MB."; }
+  echo "SAY Copying Mac OS 9 to a larger disk"
+  old=; new=; undo() { [ -z "$new" ] || close_image "$new"; [ -z "$old" ] || close_image "$old"; rm -f "$N"; open_image "$IMG"; bad "$*"; }
+  rm -f "$N"; hdiutil create -quiet -type SPARSE -layout SPUD -size ${GB}g -fs HFS+ -volname "$name" "$N" || undo "Couldn't make the larger disk image."
+  open_image "$IMG" -readonly -nobrowse && old=$V || undo "The disk image with Mac OS 9 doesn't open."; open_image "$N" -nobrowse && new=$V || undo "Couldn't open the larger disk image."
+  sleep 2; [ "$old" != "$new" ] && df "$old" "$new" | awk 'NR > 1 { print $1 }' | sort -u | wc -l | grep -q 2 || undo "The larger disk image didn't open as it should."
+  ls -A "$old" | while read -r f; do case "$f" in ._*|.Trashes|.fseventsd|.Spotlight-V100|.HFS+*|.vol|.journal*) continue ;; esac; ditto --rsrc "$old/$f" "$new/$f" || exit 1; done || undo "Mac OS 9 couldn't be copied. Nothing has changed."
+  # everything there? Only then does the new one take the old one's place, and the old one goes to the Trash
+  count() { find "$1" -name .Trashes -prune -o -name .fseventsd -prune -o -name .Spotlight-V100 -prune -o -name '._*' -prune -o -type f -print | wc -l; }
+  a=`count "$old"`; b=`count "$new"`; V=$new; set -- `room`
+  [ $a -gt 0 ] && [ $a -eq $b ] && [ $(($2 + 20480)) -gt $used ] && [ $1 -gt $((was + 102400)) ] || undo "Mac OS 9 couldn't be copied completely. Nothing has changed."
+  close_image "$new" && new= && close_image "$old" && old= || undo "The copy is in use. Nothing has changed."
+  k="$S/`basename "$IMG" .sparseimage` ($((was / 1048576 + 1)) GB).sparseimage"; mv "$IMG" "$k" && mv "$N" "$IMG"
+  if open_image "$IMG" && [ `count "$V"` -eq $a ]; then trash "$k"; echo "OLD `basename "$k"`"; echo DONE; else close_image "$V"; mv "$k" "$IMG"; open_image "$IMG"; bad "The larger disk image doesn't open. Nothing has changed."; fi; exit 0
+fi
 if [ "$1" = connect ]; then connect; exit 0; fi
 if [ "$1" = paper ]; then case $2 in on) paper_on ;; off) paper_off ;; *) exit 2 ;; esac; exit; fi
 if [ "$1" = remove ]; then
@@ -96,7 +139,6 @@ W=`mktemp -d "$S/setup.XXXXXX"` || fail "There is no room for temporary files."
 exec 3>&1; main() {
 date; echo "$*"
 [ "`uname -p`" = i386 ] || fail "This version of Classicus is for Intel Macs."
-[ "`sysctl -n hw.optional.x86_64 2>/dev/null`" = 1 ] || fail "Classicus needs a 64-bit Intel processor: Core 2 Duo, Xeon, or newer (i-Series). The 32-bit only Core Solo and Core Duo processors are not supported."
 case "`sw_vers -productVersion`" in 10.[456]|10.[456].*) ;; *) fail "This version of Classicus is for Mac OS X 10.4 to 10.6." ;; esac
 [ -e /usr/libexec/oah/translate ] || fail "Rosetta isn't installed. It is in the Optional Installs of the Snow Leopard disc, or open any PowerPC application, which offers to install it."
 tbe_running && fail "Classic is running. Stop it first, then try again."
@@ -135,7 +177,7 @@ if [ "$3" != - ]; then
   else
   VN="Mac OS 9"; [ -e "$IMG" ] && { i=2; while [ -e "$S/Mac OS 9 $i.sparseimage" ]; do i=$((i + 1)); done; IMG="$S/Mac OS 9 $i.sparseimage"; VN="Mac OS 9 $i"; }
   echo "SAY Making a disk image for Mac OS 9"
-  hdiutil create -quiet -type SPARSE -size 4g -fs HFS+ -volname "$VN" "$IMG" || fail "Couldn't make the disk image for Mac OS 9."
+  hdiutil create -quiet -type SPARSE -layout SPUD -size 4g -fs HFS+ -volname "$VN" "$IMG" || fail "Couldn't make the disk image for Mac OS 9."
   V=`hdiutil attach -noverify "$IMG" | sed -n 's,.*\(/Volumes/.*\),\1,p' | tail -1`; [ -d "$V" ] || fail "The disk image for Mac OS 9 doesn't open."
   fi
   P0=$((P0 + 3)); echo "PROGRESS $P0"; echo "SAY Installing Mac OS 9"

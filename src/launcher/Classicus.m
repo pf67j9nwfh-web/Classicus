@@ -29,7 +29,16 @@
 #define STARTUP_PATH @"/System/Library/CoreServices/Classic Startup.app/Contents/MacOS/Classic Startup.tiger"
 #endif
 
+#ifdef CLASSICUS_INTEL
+#define DISKROW 32
+#else
+#define DISKROW 0
+#endif
+#ifdef CLASSICUS_INTEL
+static BOOL OnImage(void);
+#endif
 @interface ClassicusController : NSObject {
+    int enlargeTo; BOOL enlargeRestart; NSButton *diskButton;       /* the disk image with Mac OS 9, once Classic has stopped: GB */
     NSWindow *window;
     NSTextField *status;
     NSProgressIndicator *spinner;
@@ -159,28 +168,32 @@ static void FinderToFront(void)     /* without the new window that opening it ag
 - (void)buildWindow
 {
     NSImageView *icon; NSImage *img;
-    window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 250)
+    window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 250 + DISKROW)
                                          styleMask:NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
                                            backing:NSBackingStoreBuffered defer:NO];
     [window setTitle:@"Classic"]; [window setReleasedWhenClosed:NO]; [window center];
-    icon = [[[NSImageView alloc] initWithFrame:NSMakeRect(20, 162, 64, 64)] autorelease];
+    icon = [[[NSImageView alloc] initWithFrame:NSMakeRect(20, 162 + DISKROW, 64, 64)] autorelease];
     img = [[[NSImage alloc] initWithContentsOfFile:CSICON] autorelease];
     if (img) [icon setImage:img];
     [[window contentView] addSubview:icon];
-    status = [[[NSTextField alloc] initWithFrame:NSMakeRect(100, 192, 300, 34)] autorelease];
+    status = [[[NSTextField alloc] initWithFrame:NSMakeRect(100, 192 + DISKROW, 300, 34)] autorelease];
     [status setEditable:NO]; [status setBordered:NO]; [status setDrawsBackground:NO];
     [status setFont:[NSFont boldSystemFontOfSize:13]];
     [[window contentView] addSubview:status];
-    appsField = [[[NSTextField alloc] initWithFrame:NSMakeRect(100, 154, 300, 34)] autorelease];
+    appsField = [[[NSTextField alloc] initWithFrame:NSMakeRect(100, 154 + DISKROW, 300, 34)] autorelease];
     [appsField setEditable:NO]; [appsField setBordered:NO]; [appsField setDrawsBackground:NO];
     [appsField setFont:[NSFont systemFontOfSize:11]];
     [[window contentView] addSubview:appsField];
-    spinner = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(100, 170, 300, 16)] autorelease];
+    spinner = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(100, 170 + DISKROW, 300, 16)] autorelease];
     [spinner setStyle:NSProgressIndicatorBarStyle]; [spinner setIndeterminate:YES]; [spinner setDisplayedWhenStopped:NO];
     [[window contentView] addSubview:spinner];
-    finderButton = [self button:@"Open Mac OS 9 Finder Window" action:@selector(finderWindow:) frame:NSMakeRect(94, 112, 310, 32)];
-    [self button:@"Always Open Documents With\u2026" action:@selector(setDefault:) frame:NSMakeRect(94, 80, 310, 32)];
-    colorsPop = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(97, 51, 304, 26) pullsDown:NO] autorelease]; [colorsPop setMenu:[self colorsMenu]]; [colorsPop setToolTip:@"What Mac OS 9 sees. Some old programs want 256 or 16 colors, or black and white."]; [[window contentView] addSubview:colorsPop];
+    finderButton = [self button:@"Open Mac OS 9 Finder Window" action:@selector(finderWindow:) frame:NSMakeRect(94, 112 + DISKROW, 310, 32)];
+    [self button:@"Always Open Documents With\u2026" action:@selector(setDefault:) frame:NSMakeRect(94, 80 + DISKROW, 310, 32)];
+    colorsPop = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(97, 51 + DISKROW, 304, 26) pullsDown:NO] autorelease]; [colorsPop setMenu:[self colorsMenu]]; [colorsPop setToolTip:@"What Mac OS 9 sees. Some old programs want 256 or 16 colors, or black and white."]; [[window contentView] addSubview:colorsPop];
+#ifdef CLASSICUS_INTEL
+    { NSEnumerator *e = [[[window contentView] subviews] objectEnumerator]; NSView *v; while ((v = [e nextObject])) [v setAutoresizingMask:NSViewMinYMargin]; }     /* they stay at the top when the row below goes away */
+    diskButton = [self button:@"Mac OS 9 Disk Size\u2026" action:@selector(diskSize:) frame:NSMakeRect(94, 48, 310, 32)];
+#endif
     startButton = [self button:@"Start" action:@selector(start:) frame:NSMakeRect(94, 14, 100, 32)];
     stopButton  = [self button:@"Stop" action:@selector(stop:) frame:NSMakeRect(194, 14, 100, 32)];
     [self button:@"Setup\u2026" action:@selector(openSetup:) frame:NSMakeRect(4, 14, 90, 32)];
@@ -212,6 +225,7 @@ static void FinderToFront(void)     /* without the new window that opening it ag
     if (stopping) {
         if (!p) { stopping = NO; }
         else if (OpenApps() == 0 || [stopDeadline timeIntervalSinceNow] < 0) { stopping = NO; [self killTBE]; p = RunningTBE(); ready = NO; }
+        if (!stopping && enlargeTo && !p) { [self performSelector:@selector(enlarge) withObject:nil afterDelay:1]; return; }
         if (!stopping && !restartAfterStop && [window isVisible]) [self performSelector:@selector(windowToFront) withObject:nil afterDelay:1.0];     /* the next application came forward as Classic ended */
         if (!stopping && restartAfterStop) { restartAfterStop = NO; [self launchTBE]; p = RunningTBE(); }
     }
@@ -764,6 +778,7 @@ static void AddFolder(NSMenu *m, NSString *dir, id target, int depth)      /* th
 - (BOOL)hasPaper { return [[NSFileManager defaultManager] fileExistsAtPath:[@"~/Library/LaunchAgents/net.classicus.paper.plist" stringByExpandingTildeInPath]]; }
 - (BOOL)validateMenuItem:(NSMenuItem *)i
 {
+    if ([i action] == @selector(diskSize:)) return OnImage();
     if ([i action] == @selector(paper:)) [i setTitle:[self hasPaper] ? @"Remove Printer \u201cClassicus Paper\u201d" : @"Add Printer \u201cClassicus Paper\u201d"];
     return YES;
 }
@@ -785,8 +800,73 @@ static void AddFolder(NSMenu *m, NSString *dir, id target, int depth)      /* th
     [NSApp terminate:nil];
 }
 #endif
+#ifdef CLASSICUS_INTEL
+/* the disk image with Mac OS 9 is made for 4 GB. It takes only the room of what is on it, so it can just as well be larger */
+static NSString *DiskTool(NSString *a, NSString *b)     /* classicus-intel disk or enlarge; keeps the window alive meanwhile */
+{
+    NSTask *t = [[[NSTask alloc] init] autorelease]; NSPipe *p = [NSPipe pipe]; NSMutableArray *arg = [NSMutableArray arrayWithObjects:[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"classicus-intel"], a, nil]; NSString *c = ClassicSystemFolder(); if (!c && [SystemFolders() count]) c = [SystemFolders() objectAtIndex:0];
+    NSMutableData *d = [NSMutableData data]; NSData *x; if (b) [arg addObject:b]; [arg addObject:c ? c : @"-"];
+    [t setLaunchPath:@"/bin/sh"]; [t setArguments:arg]; [t setStandardOutput:p]; [t setStandardInput:[NSFileHandle fileHandleWithNullDevice]]; [t launch];
+    if (b) while ([t isRunning]) [[NSRunLoop currentRunLoop] runMode:NSModalPanelRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.1]];
+    while ([(x = [[p fileHandleForReading] availableData]) length]) [d appendData:x];
+    return [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease];
+}
+static NSTextField *Label(NSView *v, NSString *s, NSRect r, BOOL bold)
+{
+    NSTextField *f = [[[NSTextField alloc] initWithFrame:r] autorelease]; [f setEditable:NO]; [f setBordered:NO]; [f setDrawsBackground:NO]; [f setFont:bold ? [NSFont boldSystemFontOfSize:13] : [NSFont systemFontOfSize:11]]; [f setStringValue:s]; [v addSubview:f]; return f;
+}
+/* is Mac OS 9 on a disk image of Classicus, or on a disk of this Mac? */
+static BOOL OnImage(void)
+{
+    static NSString *last; static BOOL yes; NSString *c = ClassicSystemFolder(); NSArray *a; NSTask *t;
+    if (!c && [(a = SystemFolders()) count]) c = [a objectAtIndex:0]; if (![c hasPrefix:@"/Volumes/"]) return NO;
+    if (last && [last isEqualToString:c]) return yes;
+    t = [NSTask launchedTaskWithLaunchPath:@"/bin/sh" arguments:[NSArray arrayWithObjects:[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"classicus-intel"], @"image", c, nil]]; [t waitUntilExit];
+    [last release]; last = [c copy]; yes = [t terminationStatus] == 0; return yes;
+}
+- (void)showDiskRow
+{
+    BOOL on = OnImage(); NSRect r = [window frame]; if (on == ![diskButton isHidden]) return;
+    [diskButton setHidden:!on]; r.size.height += on ? DISKROW : -DISKROW; r.origin.y -= on ? DISKROW : -DISKROW; [window setFrame:r display:YES];
+}
+- (IBAction)diskSize:(id)sender
+{
+    NSString *o = DiskTool(@"disk", nil), *name; NSArray *w; int gb, mb, k, n = 0; NSPanel *panel; NSView *v; NSPopUpButton *pop; NSButton *b; NSImageView *im; static const int sizes[] = { 8, 16, 32, 64, 128, 256 }; NSRange r = [o rangeOfString:@"DISK "];
+    [NSApp activateIgnoringOtherApps:YES];
+    if (r.location == NSNotFound) { NSRunAlertPanel(@"Mac OS 9 isn't on a disk image.", @"It is on a disk of this Mac, and has all the room that the disk has.", @"OK", nil, nil); return; }
+    o = [[o substringFromIndex:NSMaxRange(r)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]; w = [o componentsSeparatedByString:@" "]; if ([w count] < 3) return;
+    gb = [[w objectAtIndex:0] intValue]; mb = [[w objectAtIndex:1] intValue]; name = [[w subarrayWithRange:NSMakeRange(2, [w count] - 2)] componentsJoinedByString:@" "];
+    panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 440, 176) styleMask:NSTitledWindowMask backing:NSBackingStoreBuffered defer:NO] autorelease]; [panel setReleasedWhenClosed:NO]; [panel setTitle:@"Mac OS 9 Disk Size"]; v = [panel contentView];
+    im = [[[NSImageView alloc] initWithFrame:NSMakeRect(20, 92, 64, 64)] autorelease]; [im setImage:[[NSWorkspace sharedWorkspace] iconForFile:[@"/Volumes" stringByAppendingPathComponent:name]]]; [im setImageScaling:NSScaleProportionally]; [v addSubview:im];
+    Label(v, [NSString stringWithFormat:@"\u201c%@\u201d has room for %d GB, and %.1f GB of it %@ free.", name, gb, mb / 1024.0, mb < 1126 && mb > 970 ? @"is" : @"are"], NSMakeRect(100, 122, 322, 34), YES);
+    Label(v, @"It can be larger. On this Mac it takes only as much room as the files on it. Classic has to stop for this, and starts again afterwards.", NSMakeRect(100, 74, 322, 44), NO);
+    Label(v, @"New size:", NSMakeRect(100, 50, 70, 16), NO);
+    pop = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(166, 43, 110, 26) pullsDown:NO] autorelease]; for (k = 0; k < 6; k++) if (sizes[k] > gb) { [pop addItemWithTitle:[NSString stringWithFormat:@"%d GB", sizes[k]]]; [[pop lastItem] setTag:sizes[k]]; n++; } [v addSubview:pop];
+    b = [[[NSButton alloc] initWithFrame:NSMakeRect(326, 12, 100, 32)] autorelease]; [b setBezelStyle:NSRoundedBezelStyle]; [b setTitle:@"Enlarge"]; [b setKeyEquivalent:@"\r"]; [b setTarget:NSApp]; [b setAction:@selector(stopModal)]; [b setEnabled:n > 0]; [v addSubview:b];
+    b = [[[NSButton alloc] initWithFrame:NSMakeRect(226, 12, 100, 32)] autorelease]; [b setBezelStyle:NSRoundedBezelStyle]; [b setTitle:@"Cancel"]; [b setKeyEquivalent:@"\033"]; [b setTarget:NSApp]; [b setAction:@selector(abortModal)]; [v addSubview:b];
+    [panel center]; k = [NSApp runModalForWindow:panel]; [panel orderOut:nil]; if (k == NSRunAbortedResponse || !n) return;
+    enlargeTo = [[pop selectedItem] tag]; enlargeRestart = RunningTBE() != 0; if (enlargeRestart) [self stop:nil];
+    if (!stopping) [self performSelector:@selector(enlarge) withObject:nil afterDelay:.5];
+}
+- (void)enlarge          /* Classic has stopped */
+{
+    int gb = enlargeTo; NSPanel *panel; NSProgressIndicator *bar; NSString *o; NSRange r; NSModalSession m; if (!gb) return; enlargeTo = 0;
+    if (RunningTBE()) { NSRunAlertPanel(@"The disk wasn't enlarged.", @"Classic is still running.", @"OK", nil, nil); return; }
+    panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 360, 84) styleMask:NSTitledWindowMask backing:NSBackingStoreBuffered defer:NO] autorelease]; [panel setReleasedWhenClosed:NO]; [panel setTitle:@"Mac OS 9 Disk Size"];
+    Label([panel contentView], @"Enlarging the disk\u2026 This can take a few minutes.", NSMakeRect(18, 48, 324, 18), NO);
+    bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 20, 320, 20)] autorelease]; [bar setIndeterminate:YES]; [bar setUsesThreadedAnimation:YES]; [[panel contentView] addSubview:bar]; [bar startAnimation:nil];
+    [NSApp activateIgnoringOtherApps:YES]; [panel center]; m = [NSApp beginModalSessionForWindow:panel]; [NSApp runModalSession:m]; o = DiskTool(@"enlarge", [NSString stringWithFormat:@"%d", gb]); [NSApp endModalSession:m]; [panel orderOut:nil];
+    r = [o rangeOfString:@"ERROR "]; if (r.location != NSNotFound || [o rangeOfString:@"DONE"].location == NSNotFound) NSRunAlertPanel(@"The disk wasn't enlarged.", @"%@", @"OK", nil, nil, r.location != NSNotFound ? [o substringFromIndex:NSMaxRange(r)] : @"The log \u201cClassicus Setup\u201d in Library, Logs has the details.");
+    if (r.location == NSNotFound) { BOOL copied = [o rangeOfString:@"OLD "].location != NSNotFound; o = DiskTool(@"disk", nil); r = [o rangeOfString:@"DISK "]; if (r.location != NSNotFound) NSRunAlertPanel(@"The disk is larger now.", copied ? @"It has room for %d GB. The old disk image is in the Trash." : @"It has room for %d GB.", @"OK", nil, nil, [[o substringFromIndex:NSMaxRange(r)] intValue]); }
+    if (enlargeRestart) [self launchTBE];
+}
+#endif
 - (IBAction)openSetup:(id)sender { [window orderOut:nil]; [[SetupController shared] show]; }
-- (void)showWindow { [NSApp activateIgnoringOtherApps:YES]; [window makeKeyAndOrderFront:nil]; }
+- (void)showWindow {
+#ifdef CLASSICUS_INTEL
+    [self showDiskRow];
+#endif
+    [NSApp activateIgnoringOtherApps:YES]; [window makeKeyAndOrderFront:nil]; }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)v
 {   /* opened again while Classic runs: show the control window; otherwise just start Classic */
@@ -841,6 +921,7 @@ static void BuildMenus(id target)
     [file addItem:[NSMenuItem separatorItem]];
     [[file addItemWithTitle:@"Classicus Setup\u2026" action:@selector(openSetup:) keyEquivalent:@""] setTarget:target];
 #ifdef CLASSICUS_INTEL
+    [[file addItemWithTitle:@"Mac OS 9 Disk Size\u2026" action:@selector(diskSize:) keyEquivalent:@""] setTarget:target];
     [[file addItemWithTitle:@"Add Printer \u201cClassicus Paper\u201d" action:@selector(paper:) keyEquivalent:@""] setTarget:target];
     [[file addItemWithTitle:@"Remove Classicus\u2026" action:@selector(removeAll:) keyEquivalent:@""] setTarget:target];
 #endif

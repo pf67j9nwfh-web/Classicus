@@ -50,6 +50,7 @@ static NSString *ChosenSystemFolder(void)     /* as the Classic pane saves it; i
     NSDictionary *d = [(id)CFPreferencesCopyValue(CFSTR("SystemFolder"), CFSTR("com.apple.Classic"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) autorelease];
     NSString *p = [d isKindOfClass:[NSDictionary class]] ? [d objectForKey:@"FullPath"] : nil; return [p isKindOfClass:[NSString class]] ? p : nil;
 }
+NSString *ClassicSystemFolder(void) { return ChosenSystemFolder(); }
 NSArray *SystemFolders(void)     /* that Classic can use, the chosen one first */
 {
     NSMutableArray *a = [NSMutableArray array]; NSString *v = ChosenSystemFolder(); int i;

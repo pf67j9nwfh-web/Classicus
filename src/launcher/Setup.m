@@ -111,11 +111,14 @@ static NSString *Run(NSString *tool, NSArray *args)     /* output of a short com
 #ifdef CLASSICUS_INTEL
 void MountMacOS9(void)      /* the disk image that Setup makes for Mac OS 9 ("Mac OS 9.sparseimage", or with a number if there was one already) */
 {
-    NSString *c = ChosenSystemFolder(), *n; NSEnumerator *e; NSArray *a; if (c && SystemFile(c)) return;
+    NSString *c = ChosenSystemFolder(), *n; NSEnumerator *e; NSArray *a; NSMutableArray *m = [NSMutableArray array]; BOOL there = c && SystemFile(c);
     a = [[[NSFileManager defaultManager] directoryContentsAtPath:Support()] sortedArrayUsingSelector:@selector(compare:)];
-    for (e = [a objectEnumerator]; (n = [e nextObject]); ) if ([n hasPrefix:@"Mac OS 9"] && [[n pathExtension] isEqualToString:@"sparseimage"]) {
-        Run(@"/usr/bin/hdiutil", [NSArray arrayWithObjects:@"attach", @"-noverify", [Support() stringByAppendingPathComponent:n], nil]);
-        if (!c || SystemFile(c)) return;
+    for (e = [a objectEnumerator]; (n = [e nextObject]); ) if ([n hasPrefix:@"Mac OS 9"] && [[n pathExtension] isEqualToString:@"sparseimage"]) [m addObject:n];
+    /* several, for several languages perhaps: all of them, so that the Classic pane shows all to choose from */
+    if (there && ([m count] < 2 || ![c hasPrefix:@"/Volumes/"])) return;
+    for (e = [m objectEnumerator]; (n = [e nextObject]); ) {
+        if (![[NSFileManager defaultManager] fileExistsAtPath:[@"/Volumes" stringByAppendingPathComponent:[n stringByDeletingPathExtension]]])
+            Run(@"/usr/bin/hdiutil", [NSArray arrayWithObjects:@"attach", @"-noverify", [Support() stringByAppendingPathComponent:n], nil]);
     }
 }
 #endif

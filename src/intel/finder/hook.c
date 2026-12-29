@@ -178,7 +178,6 @@ static OSStatus h_LSOpenApplication(const LSApplicationParameters *ap, ProcessSe
 /* IconServices (in LaunchServices) lays the "unsupported" badge ('ubdg', a crossed circle) over the icon of every application that
    can't run here, Mac OS 9 ones included. They open now, so leave it off. Where it is added, %r12 holds the item's FSCatalogInfo;
    folders (packages) keep the badge. */
-#ifdef __LP64__
 #include <fcntl.h>
 #include <sys/stat.h>
 static unsigned u16(const unsigned char *p) { return p[0] << 8 | p[1]; }
@@ -241,23 +240,29 @@ static int family(const char *path, OSType type, unsigned char **out, unsigned *
     free(f.d); return ok;
 }
 static long (*addicon_real)(OSType, long, void *); static long (*addfamily)(const void *, long, long, void *);
-/* Called where ISBuildBaseImage falls back to the generic application or document icon; it has the item in %r14 (an FSRef) and
-   %r13 (its FSCatalogInfo). 10.6 no longer gets the icons that a Mac OS 9 application gives itself and its documents from its BNDL. */
+/* 10.6 no longer gets the icons that a Mac OS 9 application gives itself and its documents from its BNDL. This does, where ISBuildBaseImage
+   falls back to the generic application or document icon (type) for the item whose FSRef is at this address. */
+static int own_icon(vm_address_t at, OSType type, long flags, void *image)
+{
+    FSRef ref; FSCatalogInfo ci; vm_size_t got = 0; char path[1024]; unsigned char *fam = 0; unsigned n = 0; OSType ft, cr; long e = -1;
+    if (vm_read_overwrite(mach_task_self(), at, sizeof ref, (vm_address_t)&ref, &got) == KERN_SUCCESS && FSGetCatalogInfo(&ref, kFSCatInfoNodeFlags | kFSCatInfoFinderInfo, &ci, 0, 0, 0) == noErr
+        && !(ci.nodeFlags & kFSNodeIsDirectoryMask)) {
+        ft = ((FileInfo *)ci.finderInfo)->fileType; cr = ((FileInfo *)ci.finderInfo)->fileCreator;
+        if (ft == 'APPL' || ft == 'APPC' || ft == 'APPD' || ft == 'appe') { if (FSRefMakePath(&ref, (UInt8 *)path, sizeof path) == noErr) family(path, ft, &fam, &n) || (ft != 'APPL' && family(path, 'APPL', &fam, &n)); }
+        else if (type == 'docu' && ft && cr && cr != '????') { FSRef app;
+            if (LSFindApplicationForInfo(cr, 0, 0, &app, 0) == noErr && FSRefMakePath(&app, (UInt8 *)path, sizeof path) == noErr) family(path, ft, &fam, &n); }
+    }
+    if (fam) { e = addfamily(fam, n, flags, image); free(fam); }
+    return e == 0;
+}
+#ifdef __LP64__
+/* the item is in %r14 (an FSRef) and %r13 (its FSCatalogInfo) */
 __attribute__((used)) long hook_addicon(OSType type, long flags, void *image, const void *const *reg, const unsigned char *ret)
 {
     if (type == 'ubdg') { char c[8]; vm_size_t got = 0;      /* reg[0]: %r12 there */
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)reg[0], 8, (vm_address_t)c, &got) == KERN_SUCCESS && !(((const FSCatalogInfo *)c)->nodeFlags & kFSNodeIsDirectoryMask)) return 0; }
     else if ((type == 'APPL' || type == 'docu') && addfamily && ret[-10] == 0xbf && *(const OSType *)(ret - 9) == type) {   /* movl $type,%edi; call: only in that function */
-        FSRef ref; FSCatalogInfo ci; vm_size_t got = 0; char path[1024]; unsigned char *fam = 0; unsigned n = 0; OSType ft, cr; long e = -1;
-        if (vm_read_overwrite(mach_task_self(), (vm_address_t)reg[2], sizeof ref, (vm_address_t)&ref, &got) == KERN_SUCCESS && FSGetCatalogInfo(&ref, kFSCatInfoNodeFlags | kFSCatInfoFinderInfo, &ci, 0, 0, 0) == noErr
-            && !(ci.nodeFlags & kFSNodeIsDirectoryMask)) {
-            ft = ((FileInfo *)ci.finderInfo)->fileType; cr = ((FileInfo *)ci.finderInfo)->fileCreator;
-            if (ft == 'APPL' || ft == 'APPC' || ft == 'APPD' || ft == 'appe') { if (FSRefMakePath(&ref, (UInt8 *)path, sizeof path) == noErr) family(path, ft, &fam, &n) || (ft != 'APPL' && family(path, 'APPL', &fam, &n)); }
-            else if (type == 'docu' && ft && cr && cr != '????') { FSRef app;
-                if (LSFindApplicationForInfo(cr, 0, 0, &app, 0) == noErr && FSRefMakePath(&app, (UInt8 *)path, sizeof path) == noErr) family(path, ft, &fam, &n); }
-        }
-        if (fam) { e = addfamily(fam, n, flags, image); free(fam); }
-        if (e == 0) return 0;
+        if (own_icon((vm_address_t)reg[2], type, flags, image)) return 0;
     }
     return addicon_real(type, flags, image);
 }
@@ -266,13 +271,16 @@ __asm__(".text\n.globl _hook_addicon_entry\n_hook_addicon_entry:\n\tpushq %r15\n
         "\tsubq $8,%rsp\n\tcall _hook_addicon\n\taddq $40,%rsp\n\tret\n");
 static const struct rb_ { const char *name; void *repl; } icontab[] = { { "__ISAddSystemIconToImage", hook_addicon_entry } };
 #elif defined __i386__
-/* 10.4 and 10.5: 'ubdg' is only added in GetImageForFSItem, whose fourth argument is the item's FSCatalogInfo */
-static long (*addicon_real)(OSType, long, void *);
+/* 'ubdg' is only added in GetImageForFSItem, whose fourth argument is the item's FSCatalogInfo. ISBuildBaseImage's first one is its FSRef. */
 static __attribute__((noinline)) long h_addicon(OSType type, long flags, void *image)
 {
     if (type == 'ubdg') { const char *fp = __builtin_frame_address(1); FSCatalogInfo ci; vm_address_t a = 0; vm_size_t got = 0; vm_offset_t d = 0; mach_msg_type_number_t n = 0;
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp + 0x14, 4, (vm_address_t)&a, &got) == KERN_SUCCESS && a && vm_read(mach_task_self(), a, sizeof ci, &d, &n) == KERN_SUCCESS) {
             int dir = ((const FSCatalogInfo *)d)->nodeFlags & kFSNodeIsDirectoryMask; vm_deallocate(mach_task_self(), d, n); if (!dir) return 0; } }
+    else if ((type == 'APPL' || type == 'docu') && addfamily) { const unsigned char *r = __builtin_return_address(0), *fp = __builtin_frame_address(1); vm_address_t a = 0; vm_size_t got = 0;
+        /* movl local,%reg; movl %reg,4(%esp); movl $type,(%esp); call: only in that function */
+        if (r[-12] == 0xc7 && r[-11] == 0x04 && r[-10] == 0x24 && *(const OSType *)(r - 9) == type && r[-22] == 0x8b && *(const int *)(r - 20) < 0
+            && vm_read_overwrite(mach_task_self(), (vm_address_t)fp + 8, 4, (vm_address_t)&a, &got) == KERN_SUCCESS && a && own_icon(a, type, flags, image)) return 0; }
     return addicon_real(type, flags, image);
 }
 /* 10.4 has no way to let a running program come to the front without an icon in the Dock (later TruBlueEnvironment says that it is a UIElement).
@@ -340,7 +348,7 @@ static void add_image(const struct mach_header *h, intptr_t slide)
     }
 #elif defined __i386__
     if (with_icons && strstr(di.dli_fname, os < 0x1050 ? "/HIServices.framework/" : "/LaunchServices.framework/")) {     /* where the badge is added */
-        if (!addicon_real) addicon_real = dlsym(RTLD_DEFAULT, "_ISAddSystemIconToImage");
+        if (!addicon_real) { addicon_real = dlsym(RTLD_DEFAULT, "_ISAddSystemIconToImage"); if (os >= 0x1060) addfamily = dlsym(RTLD_DEFAULT, "_ISAddIconFamilyPtrToImage"); }
         if (addicon_real && access(support("badge.keep"), F_OK)) { n = rebind((const mh_t *)h, slide, (const struct rb *)icontab, 1); logf_("badge hook: %d\n", n); }
     }
     if (os < 0x1050 && strstr(di.dli_fname, "/MacOS/Dock")) {
@@ -364,8 +372,6 @@ __attribute__((constructor)) static void hook_init(void)
     os = v;
 #ifdef __LP64__
     if (v < 0x1060) with_icons = 0;
-#else
-    if (v >= 0x1060) with_icons = 0;     /* its Finder is a 64-bit program */
 #endif
     logf_("loaded\n");
     _dyld_register_func_for_add_image(add_image);

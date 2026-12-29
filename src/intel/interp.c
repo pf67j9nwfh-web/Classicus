@@ -76,7 +76,11 @@ static u32 fctiw(ppc *c, double d, int z)
 {
     if (isnan64(d)) return 0x80000000;
     if (d >= 2147483648.0) return 0x7fffffff; if (d < -2147483649.0) return 0x80000000;
+#ifdef __i386__
+    { __m128d v = _mm_set_sd(d); u32 r = z ? _mm_cvttsd_si32(v) : _mm_cvtsd_si32(v); return r == 0x80000000 && d > 0 ? 0x7fffffff : r; }
+#else
     { __m128d v = _mm_set_sd(d); s64 r = z ? _mm_cvttsd_si64(v) : _mm_cvtsd_si64(v); return r > 0x7fffffff ? 0x7fffffff : r < -2147483648ll ? 0x80000000 : (u32)r; }
+#endif
 }
 u32 ppc_fctiw(ppc *c, u64 u, int z) { double d; memcpy(&d, &u, 8); return fctiw(c, d, z); }
 static void fcmp(ppc *c, u32 i) { double a = FA, b = FB; u32 v = isnan64(a) || isnan64(b) ? 1 : a < b ? 8 : a > b ? 4 : 2; crset(c, i >> 23 & 7, v); c->fpscr = (c->fpscr & ~0xf000u) | v << 12; }

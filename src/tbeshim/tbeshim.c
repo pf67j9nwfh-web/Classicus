@@ -65,7 +65,7 @@ static int cl_own_gfx(void);     /* Classicus draws Classic's windows itself (al
 #define CL_TIGER_HOOKS "_CPLAddPrinterToClassic _CFPreferencesCopyValue _CFPreferencesCopyAppValue _PBReadSync _CPSRegisterChild _CPSUnregisterChild _CPSSignalAppReady _CPSSetFrontProcess " \
     "_CPSDequeueServiceReq _CPSCompleteServiceReq _CPSPBGetProcessInfo _CPSMarkChildWindow _aeCheckinApp _AESendMessage _AESendWithMach _CGSGetNextEventRecordFromMessage " \
     "_AudioDeviceStart _AudioDeviceStop _abort _CFBundleCopyResourceURLForLocalization _CFStringCreateWithCString _vm_deallocate _vm_allocate _vm_protect "
-#define CL_TIGER_GFX "_CGDisplaySwitchToMode _CGDisplayCapture _CGDisplayRelease _CGLSetFullScreen _CGLClearDrawable _CGLDestroyContext _CGLSetSurface _CGSSetClassicBufferingMode " \
+#define CL_TIGER_GFX "_CGDisplayAvailableModes _CGDisplaySwitchToMode _CGDisplayCapture _CGDisplayRelease _CGLSetFullScreen _CGLClearDrawable _CGLDestroyContext _CGLSetSurface _CGSSetClassicBufferingMode " \
     "_CGSSetClassicWindowFlushMode _CGSRegisterNotifyProc _CGSGetNumberOfDisplayModes _CGSNewRegionWithRect _CGSGetDisplayModeDescriptionOfLength _CGSGetCurrentDisplayMode " \
     "_CGSConfigureDisplayMode _CGSConfigureDisplayOrigin _CGSCompleteDisplayConfiguration _CGSCancelDisplayConfiguration _CGSGetDisplayPixelEncoding _CGDisplayBitsPerPixel " \
     "_CGDisplayCanSetPalette _CGPaletteCreateWithDisplay _CGSSetDisplayPalette _CGSFlushClassicShape _CGSDisplayCanHWFill _CGSDisplayCanHWCopy _CGSSetWindowTags _CGBlt_copyBytes " \
@@ -2033,7 +2033,31 @@ extern int CGLSetFullScreen(void *ctx), CGLClearDrawable(void *ctx), CGLDestroyC
 static void * volatile cl_fs_ctx; static volatile CGDirectDisplayID cl_fs_disp; static volatile UInt32 cl_fs_low;
 static CGDisplayErr cl_CGDisplayCapture(CGDirectDisplayID d) { CGDisplayErr r; cl_mode_note((long)d); if (!(r = CGDisplayCapture(d))) { cl_fs_disp = d; cl_fs_low = cl_front_low; } return r; }
 static CGDisplayErr cl_CGDisplayRelease(CGDirectDisplayID d) { if (d == cl_fs_disp) cl_fs_disp = 0; return CGDisplayRelease(d); }
-static CGDisplayErr cl_CGDisplaySwitchToMode(CGDirectDisplayID d, CFDictionaryRef m) { cl_mode_time = cl_now(); return CGDisplaySwitchToMode(d, m); }
+/* aglSetFullScreen with 0 for the refresh rate means any. TruBlueEnvironment looks for a mode with exactly that rate, which it finds only
+   on displays that don't tell theirs (those of portables); with others OpenGL and RAVE games couldn't go full screen. So it gets each
+   mode twice: as it is, and then again without a rate, those with 60 Hz first. */
+static struct { CFDictionaryRef as0, m; } cl_any[256]; static int cl_nany;
+static CFArrayRef cl_CGDisplayAvailableModes(CGDirectDisplayID d)
+{
+    CFArrayRef a = CGDisplayAvailableModes(d); static CFMutableArrayRef b; UInt32 from = (UInt32)__builtin_return_address(0); int i, n, pass; CFNumberRef z; double zero = 0;
+    if (from < 0x5e000000 || from >= 0x5e100000 || !a) return a;
+    for (i = 0; i < cl_nany; i++) { CFRelease(cl_any[i].as0); CFRelease(cl_any[i].m); } cl_nany = 0;
+    if (b) CFRelease(b); b = CFArrayCreateMutableCopy(0, 0, a); n = CFArrayGetCount(a); z = CFNumberCreate(0, kCFNumberDoubleType, &zero);
+    for (pass = 0; pass < 2; pass++) for (i = 0; i < n && cl_nany < 256; i++) {
+        CFDictionaryRef m = CFArrayGetValueAtIndex(a, i); CFNumberRef x = CFDictionaryGetValue(m, kCGDisplayRefreshRate); double r = 0; CFMutableDictionaryRef c;
+        if (!x || !CFNumberGetValue(x, kCFNumberDoubleType, &r) || r == 0 || (r > 59 && r < 61) != !pass) continue;
+        c = CFDictionaryCreateMutableCopy(0, 0, m); CFDictionarySetValue(c, kCGDisplayRefreshRate, z); CFArrayAppendValue(b, c); cl_any[cl_nany].as0 = c; cl_any[cl_nany++].m = CFRetain(m);
+    }
+    CFRelease(z); return b;
+}
+DYLD_INTERPOSE(cl_CGDisplayAvailableModes, CGDisplayAvailableModes)
+static CGDisplayErr cl_CGDisplaySwitchToMode(CGDirectDisplayID d, CFDictionaryRef m)
+{
+    CGDisplayErr r; int i; for (i = 0; i < cl_nany; i++) if (cl_any[i].as0 == m) { m = cl_any[i].m; break; }
+    cl_mode_time = cl_now(); r = CGDisplaySwitchToMode(d, m);
+    if (cfg_get("CLASSICUS_GFX_LOG")) { long v[3] = { 0, 0, 0 }; const CFStringRef k[3] = { kCGDisplayWidth, kCGDisplayHeight, kCGDisplayBitsPerPixel }; CFNumberRef x; int j; for (j = 0; m && j < 3; j++) if ((x = CFDictionaryGetValue(m, k[j]))) CFNumberGetValue(x, kCFNumberLongType, &v[j]); fprintf(stderr, "[gfx] switch to %ld x %ld x %ld = %d\n", v[0], v[1], v[2], r); }
+    return r;
+}
 DYLD_INTERPOSE(cl_CGDisplaySwitchToMode, CGDisplaySwitchToMode)
 /* For the whole session, like Mac OS 9's own changes: what CGDisplaySwitchToMode does ends with this process, and the display would go to the program's resolution then */
 static CGError cl_mode_back(CGDirectDisplayID d, CFDictionaryRef m)
@@ -2046,7 +2070,15 @@ static CGError cl_mode_back(CGDirectDisplayID d, CFDictionaryRef m)
 extern int CGLSetSurface(void *ctx, int cid, int wid, int sid);
 static int cl_CGLSetSurface(void *c, int cid, int wid, int sid) { int r = CGLSetSurface(c, cid, wid, sid); if (!r) { cl_gl_wid = wid; cl_gl_ctx = c; } return r; }
 DYLD_INTERPOSE(cl_CGLSetSurface, CGLSetSurface)
-static int cl_CGLSetFullScreen(void *c) { int r = CGLSetFullScreen(c); if (!r) cl_fs_ctx = c; return r; }
+extern int CGLChoosePixelFormat(const long *a, void **pf, long *n); extern const char *CGLErrorString(int e);
+static int cl_CGLChoosePixelFormat(const long *a, void **pf, long *n)
+{
+    int r = CGLChoosePixelFormat(a, pf, n), i;
+    if (cfg_get("CLASSICUS_GFX_LOG")) { fprintf(stderr, "[gfx] pixel format"); for (i = 0; i < 40 && a[i]; i++) fprintf(stderr, " %ld", a[i]); fprintf(stderr, " = %d, %p, %ld\n", r, pf ? *pf : 0, n ? *n : -1); }
+    return r;
+}
+DYLD_INTERPOSE(cl_CGLChoosePixelFormat, CGLChoosePixelFormat)
+static int cl_CGLSetFullScreen(void *c) { int r = CGLSetFullScreen(c); if (cfg_get("CLASSICUS_GFX_LOG")) fprintf(stderr, "[gfx] full screen = %d (%s)\n", r, CGLErrorString(r)); if (!r) cl_fs_ctx = c; return r; }
 static int cl_CGLClearDrawable(void *c) { if (c == cl_fs_ctx) cl_fs_ctx = 0; if (c == cl_gl_ctx) cl_gl_wid = 0; return CGLClearDrawable(c); }
 static int cl_CGLDestroyContext(void *c) { if (c == cl_fs_ctx) cl_fs_ctx = 0; if (c == cl_gl_ctx) cl_gl_wid = 0; return CGLDestroyContext(c); }
 DYLD_INTERPOSE(cl_CGDisplayCapture, CGDisplayCapture)

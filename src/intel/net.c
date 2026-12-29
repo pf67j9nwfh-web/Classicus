@@ -300,5 +300,10 @@ int net_start(void)
     fcntl(p[0], F_SETFD, FD_CLOEXEC); nfd = p[0]; nonblock(nfd); for (i = 0; i < MAXF; i++) T[i].s = -1;
     { FILE *f = getenv("CLASSICUS_CONF") ? fopen(getenv("CLASSICUS_CONF"), "r") : 0; char l[512]; if (f) { while (fgets(l, sizeof l, f)) if (!strncmp(l, "CLASSICUS_NET_LOG=", 18)) logn = atoi(l + 18); fclose(f); } }
     { char v[16]; sprintf(v, "%d", p[1]); setenv("CLASSICUS_NET_FD", v, 1); }
-    pthread_create(&th, 0, loop, 0); return p[1];
+#ifdef __i386__
+    { extern void thread(void *(*)(void *), void *); thread(loop, 0); (void)th; }      /* engine.c */
+#else
+    pthread_create(&th, 0, loop, 0);
+#endif
+    return p[1];
 }

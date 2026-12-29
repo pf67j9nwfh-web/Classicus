@@ -352,7 +352,11 @@ static long u_CPSPostEventRecordTo(long a, long b, long c, long d, long e, long 
     return ui_pass_event((const unsigned char *)b);
 }
 struct ui_rebind { const char *name; void *repl; };
+/* Classic Startup quits when Classic is up. Rosetta sometimes crashed while it cleaned up after the program ("Classic Startup quit
+   unexpectedly", on a Core Duo with 10.6), so on Intel Macs the program ends at once. */
+static void u_exit(int st) { if (getenv("CLASSICUS_ENGINE")) { ui_logf("exit(%d)\n", st); _exit(st); } exit(st); }
 static struct ui_rebind ui_rb[] = {
+    { "_exit", (void *)u_exit },
     { "_CPSIsClassicRunningInAnySession", u_CPSIsClassicRunningInAnySession },
     { "_CPSStartClassicServices", u_CPSStartClassicServices },
     { "_CPSPostKillRequest", u_CPSPostKillRequest },

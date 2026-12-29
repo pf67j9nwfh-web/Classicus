@@ -4,7 +4,11 @@
 #include "ppc.h"
 #include <math.h>
 #include <string.h>
+#ifdef __SSSE3__
 #include <tmmintrin.h>
+#else       /* the 32-bit engine: a Core Duo has SSE3 */
+#include <emmintrin.h>
+#endif
 typedef union { __m128i m; __m128 p; u8 b[16]; u16 h[8]; u32 w[4]; signed char sb[16]; s16 sh[8]; s32 sw[4]; float f[4]; u64 d[2]; } vec;
 #define B(v, k) (v).b[15 - (k)]
 #define H(v, k) (v).h[7 - (k)]
@@ -37,11 +41,17 @@ static __m128 madd(__m128 a, __m128 z, __m128 b)    /* a*z+b with one rounding (
     __m128d l = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(a), _mm_cvtps_pd(z)), _mm_cvtps_pd(b)); __m128 a2 = _mm_movehl_ps(a, a), z2 = _mm_movehl_ps(z, z), b2 = _mm_movehl_ps(b, b);
     __m128d h = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(a2), _mm_cvtps_pd(z2)), _mm_cvtps_pd(b2)); return _mm_movelh_ps(_mm_cvtpd_ps(l), _mm_cvtpd_ps(h));
 }
+#ifndef __SSSE3__
+static __m128i perm(__m128i a, __m128i b, __m128i s) { __m128i t[2], r; int k; const u8 *p = (u8 *)t, *q = (u8 *)&s; t[0] = b; t[1] = a; FORB ((u8 *)&r)[k] = p[~q[k] & 31]; return r; }
+static __m128i rev(__m128i x) { x = _mm_shuffle_epi32(_mm_shufflehi_epi16(_mm_shufflelo_epi16(x, 0x1b), 0x1b), 0x4e); return _mm_or_si128(_mm_slli_epi16(x, 8), _mm_srli_epi16(x, 8)); }
+#define _mm_shuffle_epi8(x, s) rev(x)       /* only used for that */
+#else
 static __m128i perm(__m128i a, __m128i b, __m128i s)
 {
     __m128i v = _mm_andnot_si128(s, _mm_set1_epi8(31)), k = _mm_set1_epi8(0x70);
     return _mm_or_si128(_mm_shuffle_epi8(b, _mm_add_epi8(v, k)), _mm_shuffle_epi8(a, _mm_add_epi8(_mm_xor_si128(v, _mm_set1_epi8(16)), k)));
 }
+#endif
 const u8 ppc_vrev[16] = { 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
 void (*ppc_cr6)(ppc *, u32);
 static void cr6(ppc *c, __m128i r) { int m = _mm_movemask_epi8(r); u32 n = m == 0xffff ? 8 : !m ? 2 : 0; if (c->crmode) ppc_cr6(c, n); else c->cr = (c->cr & ~0xf0u) | n << 4; }

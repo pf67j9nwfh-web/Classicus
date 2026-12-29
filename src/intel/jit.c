@@ -83,7 +83,7 @@ static int dstof(int g) { return H[g] >= 0 ? H[g] : AX; }
 static u32 mask(int mb, int me) { u32 a = 0xffffffffu >> mb, b = 0xffffffffu << (31 - me); return mb <= me ? a & b : a | b; }
 static u8 *slotpage(u32 pg)
 {
-    if (ptab[pg] == missp) { int k; if (slotp + 8192 > slots + SLOT_SIZE) return 0; for (k = 0; k < 1024; k++) ((u8 **)slotp)[k] = s_miss; ptab[pg] = slotp; slotp += 8192; }
+    if (ptab[pg] == missp) { int k; if (slotp + 12288 > slots + SLOT_SIZE) return 0; for (k = 0; k < 1024; k++) ((u8 **)slotp)[k] = s_miss; ptab[pg] = slotp; memset(slotp + 8192, 0, 4096); slotp += 12288; }
     return ptab[pg];
 }
 enum { ST_GO, ST_IND, ST_SLOW };
@@ -357,11 +357,12 @@ static int one(u32 pc, u32 i)
     }
     step(pc, i, 1); return 0;
 }
+#define SHADOW(pg) ((u32 *)(ptab[pg] + 8192))
 static u8 *translate(ppc *c, u32 pc)
 {
-    u8 *start = cp; u32 p = pc; int k, n = 0, end = 0; nst = 0; startpc = pc; memset(here, 0, sizeof here);
+    u8 *start = cp; u32 p = pc, *sh = SHADOW(pc >> 12); int k, n = 0, end = 0; nst = 0; startpc = pc; memset(here, 0, sizeof here);
     while (!end) {
-        u32 i = ld32(c, p); int prev = raxcr; here[p >> 2 & 1023] = cp;
+        u32 i = ld32(c, p); int prev = raxcr; { int q = p >> 2 & 1023; if (sh[q] && sh[q] != i) sh[q] = 0xffffffffu; else if (i) sh[q] = i; } here[p >> 2 & 1023] = cp;
         raxcr = -1; if (n && i >> 26 == 16 && (i >> 23 & 1) && !(i & 1)) { raxcr = prev; if (prev >= 0) here[p >> 2 & 1023] = 0; }
         end = one(p, i); p += 4; n++;
         if (!end && (!(p & 4095) || n >= 128 || nst > 380)) { go(p - 4, p); end = 1; }
@@ -377,7 +378,7 @@ static u8 *translate(ppc *c, u32 pc)
     return start;
 }
 static u32 code_max = 48u << 20, resets;     /* this much translated code is kept; then all of it is made anew as needed */
-static void reset(void) { resets++; u32 k; for (k = 0; k < 1u << 20; k++) ptab[k] = missp; cp = code + 4096; slotp = missp + 8192; nfix = 0; }
+static void reset(void) { resets++; u32 k; for (k = 0; k < 1u << 20; k++) ptab[k] = missp; cp = code + 4096; slotp = missp + 12288; nfix = 0; }
 static u8 *h_miss(ppc *c)
 {
     u32 pc; u8 *r;
@@ -396,9 +397,17 @@ again:
     }
     pthread_mutex_unlock(&lk); return r;
 }
-static void drop(u32 pg) { if (ptab[pg] != missp) { int k; u8 **s = (u8 **)ptab[pg]; for (k = 0; k < 1024; k++) s[k] = s_miss; } }
+static void drop(u32 pg) { if (ptab[pg] != missp) { int k; u8 **s = (u8 **)ptab[pg]; for (k = 0; k < 1024; k++) s[k] = s_miss; memset(s + 1024, 0, 4096); } }
 void jit_invalidate(u32 a, u32 n) { u32 p, e; if (!code || !n) return; e = (a + n - 1) >> 12; pthread_mutex_lock(&lk); for (p = a >> 12; p <= e; p++) drop(p); pthread_mutex_unlock(&lk); }
-u32 h_icbi(ppc *c, u32 i) { u32 a = (RA ? c->r[RA] : 0) + c->r[RB]; if (ptab[a >> 12] != missp) jit_invalidate(a & ~31, 32); return 0; }
+/* Mac OS 9 often declares code changed that hasn't: then what was translated stays. SHADOW has the instructions as they were translated. */
+u32 h_icbi(ppc *c, u32 i)
+{
+    u32 a = ((RA ? c->r[RA] : 0) + c->r[RB]) & ~31, *sh; int k; if (ptab[a >> 12] == missp) return 0;
+    sh = SHADOW(a >> 12) + (a >> 2 & 1023); for (k = 0; k < 8; k++) if (sh[k] && sh[k] != ld32(c, a + 4 * k)) {
+        /* a run of instructions has at most 128 of them, so only code that starts in the 127 before can have these */
+        u8 **sl = (u8 **)ptab[a >> 12]; int e = a >> 2 & 1023, b = e < 127 ? 0 : e - 127; pthread_mutex_lock(&lk); if (ptab[a >> 12] != missp) { for (; b < e + 8; b++) sl[b] = s_miss; memset(sh, 0, 32); } pthread_mutex_unlock(&lk); return 0; }
+    return 0;
+}
 static void statics(int save) { int g; for (g = 0; g < 32; g++) if (H[g] >= 0) RC(0, save ? 0x89 : 0x8b, H[g], OR(g)); }
 static void init(void)
 {

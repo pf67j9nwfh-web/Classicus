@@ -9,7 +9,11 @@ typedef union { double d; u64 u; } fpr_t;
 enum { EX_NONE, EX_SC, EX_TRAP, EX_ILLEGAL, EX_PRIV, EX_HOST, EX_POLL, EX_ICBI, EX_ALIGN, EX_STOP };
 typedef struct ppc {
     u32 r[32];              /* 0x000 */
+#ifdef __i386__
+    u8 crb[32], pad1[32];   /* 0x080 the 32-bit translator's condition register: a byte for each bit, 0 or 1 */
+#else
     s64 crv[8];             /* 0x080 the translator's condition register: EQ low half 0, GT > 0, LT bit 62; SO in crs */
+#endif
     u32 pc, lr, ctr, cr;    /* 0x0c0 */
     u8 so, ov, ca, pad0;    /* 0x0d0 each 0 or 1 */
     u32 xer;                /* 0x0d4 the bits other than SO, OV and CA */
@@ -42,6 +46,7 @@ void ppc_set_rounding(ppc *c);
 void ppc_run_fast(ppc *c, u64 max);
 void jit_sync(ppc *c);                       /* after leaving translated code in the middle: cr */
 int jit_fault(ppc *c, u64 rip, const u64 *regs);  /* a memory fault in translated code: puts the registers back */
+int jit_fault32(ppc *c, u32 ip, const u32 *regs);
 void jit_invalidate(u32 a, u32 n);
 void jit_flush_all(void);
 int ppc_vec(ppc *c, u32 i); int ppc_vecmem(ppc *c, u32 i); extern const u8 ppc_vrev[16]; extern void (*ppc_cr6)(ppc *, u32);

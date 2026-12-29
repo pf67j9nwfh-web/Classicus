@@ -1,6 +1,6 @@
 /* A Mac OS 9 application: a lit torus through OpenGL, with the renderer's name and the frame rate in the window's title. It draws
    with one call for each vertex, then from a display list, five seconds each, and changes over again and again.
-   With FULL defined it draws full screen, 640 x 480, for 26 seconds, and shows the frame rates in a window afterwards.
+   With FULL defined it draws full screen, 640 x 480 (800 x 600 where the display has nothing smaller, as virtual Macs), for 26 seconds, and shows the frame rates in a window afterwards.
    See mkos9.py for how it becomes a Mac OS 9 application. */
 #include "os9.h"
 #ifndef FULL
@@ -47,7 +47,7 @@ int main(void)
     if (FULL) dev = ((long (*)(void))F(GetMainDevice))();
     pf = ((long (*)(void *, long, long *))F(aglChoosePixelFormat))(FULL ? &dev : 0, FULL, FULL ? full : want); if (!pf) { hw = 0; pf = ((long (*)(long, long, long *))F(aglChoosePixelFormat))(0, 0, any); }
     cx = pf ? ((long (*)(long, long))F(aglCreateContext))(pf, 0) : 0;
-    if (!cx || !((FULL ? ((long (*)(long, long, long, long, long))F(aglSetFullScreen))(cx, 640, 480, 0, 0) : ((long (*)(long, long))F(aglSetDrawable))(cx, w)) & 255) || !(((long (*)(long))F(aglSetCurrentContext))(cx) & 255)) {
+    if (!cx || !((FULL ? (((long (*)(long, long, long, long, long))F(aglSetFullScreen))(cx, 640, 480, 0, 0) & 255 ? 1 : ((long (*)(long, long, long, long, long))F(aglSetFullScreen))(cx, 800, 600, 0, 0)) : ((long (*)(long, long))F(aglSetDrawable))(cx, w)) & 255) || !(((long (*)(long))F(aglSetCurrentContext))(cx) & 255)) {
         put("OpenGL error "); num(((long (*)(void))F(aglGetError))()); put(pf ? cx ? " (drawable)" : " (context)" : " (pixel format)"); ((void (*)(long, void *))F(SetWTitle))(w, title); cx = 0; }
     for (i = 0; i <= 48; i++) { sn[i] = sine(i * 6.2831853f / 48); cs[i] = sine(i * 6.2831853f / 48 + 1.57079633f); } for (i = 0; i <= 24; i++) { sm[i] = sine(i * 6.2831853f / 24); cm[i] = sine(i * 6.2831853f / 24 + 1.57079633f); }
     if (cx) {

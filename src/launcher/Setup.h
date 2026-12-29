@@ -20,6 +20,7 @@
 @end
 BOOL ClassicInstalled(void);   /* Apple's Classic, patched by Classicus, is there */
 BOOL MacOS9Installed(void);    /* a System Folder that Classic can use, on any disk */
+NSString *ClassicSystemFolder(void);
 NSArray *SystemFolders(void);
 NSString *FolderOfType(NSString *folder, OSType t, NSString *english);     /* a folder in a System Folder, by its name there */
 NSString *ClassicLacksLanguage(void);    /* the language of Mac OS 9, if Classic's files for it aren't installed, although Tiger has them */
